@@ -46,8 +46,11 @@ Die Programmdatei liegt in `dist/OpenLabelr.app/Contents/MacOS/openlabelr`.
 openlabelr list
 openlabelr print Gläser --copies 6
 openlabelr print --text "Apfelmus {datum}" --media 29x90
-openlabelr print --file marke.pdf
+openlabelr print --file marke.pdf              # jede Seite ein Etikett
+openlabelr print --file marke.pdf --page 2     # nur Seite 2
 openlabelr render Gläser --out vorschau.png
+openlabelr history                             # gedruckte Etiketten, neueste zuerst
+openlabelr reprint 2                           # Eintrag 2 noch einmal drucken (Standard: 1)
 openlabelr import alt.lbx
 openlabelr config --ai-url http://localhost:11434/v1 --ai-model <modell>
 openlabelr config --ai-key-stdin        # Schlüssel landet im Schlüsselbund
@@ -57,6 +60,13 @@ openlabelr status
 
 Medien: `29x90`, `62x100`, `62x29`, `29` (Endlos), `62` (Endlos).
 `OPENLABELR_DRY_RUN=datei.prn` schreibt die Rasterdaten, statt zu drucken.
+
+Ein PDF mit mehreren Seiten (etwa Briefmarken-PDFs der Deutschen Post) wird seitenweise zu
+Etiketten: jede Seite ist ein eigener Druckauftrag. Die Seiten rendert der Helfer
+`openlabelr-pdf` (300 dpi, bis 200 Seiten). Ohne ihn zählt nur die erste Seite.
+`render --file` nimmt die erste Seite, außer man gibt `--page` an.
+
+Gedruckte Etiketten landen in `history.json` der Bibliothek (die letzten 50).
 
 ## MCP
 

@@ -1,3 +1,4 @@
+use crate::history;
 use crate::library::Library;
 use crate::model::Label;
 use crate::ops::{self, Source};
@@ -42,12 +43,15 @@ pub struct From {
 pub enum Cmd {
     /// Vorlagen auflisten
     List,
-    /// Etikett drucken
+    /// Etikett drucken (bei PDFs jede Seite als Etikett)
     Print {
         #[command(flatten)]
         from: From,
         #[arg(long, default_value_t = 1)]
         copies: u32,
+        /// Nur diese Seite eines PDFs (ab 1)
+        #[arg(long, value_name = "N")]
+        page: Option<usize>,
     },
     /// Vorschau als PNG speichern
     Render {
@@ -55,6 +59,17 @@ pub enum Cmd {
         from: From,
         #[arg(long)]
         out: PathBuf,
+        /// Seite eines PDFs (ab 1), sonst die erste
+        #[arg(long, value_name = "N")]
+        page: Option<usize>,
+    },
+    /// Gedruckte Etiketten auflisten, neueste zuerst
+    History,
+    /// Etikett aus dem Verlauf noch einmal drucken
+    Reprint {
+        /// Eintrag aus `history` (1 = neuester)
+        #[arg(default_value_t = 1)]
+        n: usize,
     },
     /// Vorlage aus Etikett-JSON anlegen
     New {
@@ -106,6 +121,19 @@ fn source(from: From) -> anyhow::Result<Source> {
     Ok(Source { template: from.template, text: from.text, file: from.file, label: None, media: from.media, values })
 }
 
+/// Prints each label and notes it in the history. A failed history write only warns,
+/// since the labels are already out.
+fn print_and_record(library: &Library, renderer: &mut Renderer, labels: &[Label], copies: u32) -> anyhow::Result<String> {
+    let mut messages = Vec::new();
+    for label in labels {
+        messages.push(crate::print::print(renderer, label, copies)?);
+        if let Err(e) = history::record(library, label, copies) {
+            eprintln!("Warnung: Verlauf nicht gespeichert: {e:#}");
+        }
+    }
+    Ok(messages.join("\n"))
+}
+
 pub fn run(cli: Cli, command: Cmd) -> anyhow::Result<()> {
     let library = Library::open_default();
     let renderer = || Renderer::new(library.image_dir());
@@ -121,15 +149,37 @@ pub fn run(cli: Cli, command: Cmd) -> anyhow::Result<()> {
             let names = library.list();
             out(names.join("\n"), json!({ "templates": names }));
         }
-        Cmd::Print { from, copies } => {
-            let label = ops::resolve(&library, &source(from)?)?;
-            let message = crate::print::print(&mut renderer(), &label, copies)?;
+        Cmd::Print { from, copies, page } => {
+            let labels = ops::resolve_pages(&library, &source(from)?, page)?;
+            let message = print_and_record(&library, &mut renderer(), &labels, copies)?;
             out(message.clone(), json!({ "result": message }));
         }
-        Cmd::Render { from, out: path } => {
-            let label = ops::resolve(&library, &source(from)?)?;
+        Cmd::Render { from, out: path, page } => {
+            let source = source(from)?;
+            let label = match page {
+                Some(_) => ops::resolve_pages(&library, &source, page)?.into_iter().next().context("keine Seite")?,
+                None => ops::resolve(&library, &source)?,
+            };
             std::fs::write(&path, renderer().render(&label)?.png()?)?;
             out(path.display().to_string(), json!({ "file": path }));
+        }
+        Cmd::History => {
+            let entries = history::recent(&library);
+            let human: Vec<String> = entries
+                .iter()
+                .enumerate()
+                .map(|(i, e)| format!("{}. {}  {}×  {}", i + 1, e.printed_at, e.copies, history::title(&e.label)))
+                .collect();
+            out(human.join("\n"), json!({ "entries": entries }));
+        }
+        Cmd::Reprint { n } => {
+            let entries = history::recent(&library);
+            let entry = n
+                .checked_sub(1)
+                .and_then(|i| entries.get(i))
+                .with_context(|| format!("Eintrag {n} gibt es nicht (Verlauf: {} Einträge)", entries.len()))?;
+            let message = print_and_record(&library, &mut renderer(), std::slice::from_ref(&entry.label), entry.copies)?;
+            out(message.clone(), json!({ "result": message }));
         }
         Cmd::New { name, json_file } => {
             let label: Label = serde_json::from_str(&std::fs::read_to_string(&json_file)?).context("ungültiges Etikett-JSON")?;

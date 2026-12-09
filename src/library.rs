@@ -116,6 +116,50 @@ impl Library {
         image::load_from_memory(&bytes).with_context(|| format!("{} ist kein unterstütztes Bild", source.display()))?;
         self.add_image_bytes(&bytes, if ext.is_empty() { "png" } else { &ext })
     }
+
+    /// Import every page of a PDF as its own picture, in page order. Without the bundled
+    /// `openlabelr-pdf` helper only the first page is imported (Quick Look).
+    pub fn add_pdf_pages(&self, source: &Path) -> anyhow::Result<Vec<String>> {
+        let Some(helper) = helper_for(&std::env::current_exe()?) else {
+            return Ok(vec![self.add_image_bytes(&rasterize_pdf(source)?, "png")?]);
+        };
+        let tmp = std::env::temp_dir().join(format!("openlabelr-pages-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp)?;
+        let result: anyhow::Result<Vec<String>> = (|| {
+            let out = std::process::Command::new(&helper).arg(source).arg(&tmp).output().context("openlabelr-pdf nicht startbar")?;
+            anyhow::ensure!(out.status.success(), "PDF konnte nicht gerendert werden: {}", String::from_utf8_lossy(&out.stderr).trim());
+            pages_in_order(&tmp)?
+                .iter()
+                .map(|page| {
+                    let img = image::open(page).context("PDF konnte nicht gerendert werden")?;
+                    let mut out = std::io::Cursor::new(Vec::new());
+                    crop_white(&img).write_to(&mut out, image::ImageFormat::Png)?;
+                    self.add_image_bytes(&out.into_inner(), "png")
+                })
+                .collect()
+        })();
+        let _ = std::fs::remove_dir_all(&tmp);
+        result
+    }
+}
+
+/// The page renderer bundled next to the app executable, if there is one.
+fn helper_for(exe: &Path) -> Option<PathBuf> {
+    let helper = exe.with_file_name("openlabelr-pdf");
+    helper.is_file().then_some(helper)
+}
+
+/// The PNG files the helper wrote, sorted by name (`page-0001.png` sorts in page order).
+fn pages_in_order(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let mut pages: Vec<PathBuf> = std::fs::read_dir(dir)?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "png"))
+        .collect();
+    pages.sort();
+    anyhow::ensure!(!pages.is_empty(), "PDF hat keine Seiten");
+    Ok(pages)
 }
 
 /// Rasterise page 1 with Quick Look and cut off the white border.
@@ -178,6 +222,30 @@ mod tests {
         assert_eq!(lib.load("Gläser").unwrap(), label);
         lib.delete("Gläser").unwrap();
         assert!(lib.list().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn page_helper_is_used_only_when_bundled() {
+        let dir = std::env::temp_dir().join(format!("ol-lib-helper-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("openlabelr");
+        assert!(helper_for(&exe).is_none());
+        std::fs::write(dir.join("openlabelr-pdf"), b"").unwrap();
+        assert_eq!(helper_for(&exe), Some(dir.join("openlabelr-pdf")));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pages_are_taken_in_order_and_empty_output_is_an_error() {
+        let dir = std::env::temp_dir().join(format!("ol-lib-pages-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(pages_in_order(&dir).is_err());
+        for name in ["page-0010.png", "page-0002.png", "page-0001.png", "notes.txt"] {
+            std::fs::write(dir.join(name), b"").unwrap();
+        }
+        let names: Vec<String> = pages_in_order(&dir).unwrap().iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["page-0001.png", "page-0002.png", "page-0010.png"]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

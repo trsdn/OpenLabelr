@@ -14,6 +14,9 @@ else
   echo "warning: ohne Apple-Intelligence-Helfer gebaut" >&2
   helper=
 fi
+# PDF page renderer; unlike the Apple helper a failed build stops the bundle.
+swiftc -O apple/openlabelr-pdf.swift -o "$app/MacOS/openlabelr-pdf"
+pdf_helper="$app/MacOS/openlabelr-pdf"
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 cat > "$app/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -32,9 +35,11 @@ EOF
 identity=${SIGN_IDENTITY:-$(security find-identity -v -p codesigning | sed -n 's/.*"\(Developer ID Application: .*\)"/\1/p' | head -1)}
 if [ -n "$identity" ]; then
   [ -z "$helper" ] || codesign --force --options runtime --timestamp --sign "$identity" "$helper"
+  codesign --force --options runtime --timestamp --sign "$identity" "$pdf_helper"
   codesign --force --options runtime --timestamp --sign "$identity" dist/OpenLabelr.app
 else
   [ -z "$helper" ] || codesign --force --sign - "$helper"
+  codesign --force --sign - "$pdf_helper"
   codesign --force --sign - dist/OpenLabelr.app
 fi
 codesign --verify --strict dist/OpenLabelr.app

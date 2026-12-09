@@ -2,6 +2,7 @@ mod ai;
 mod apple;
 mod cli;
 mod gui;
+mod history;
 mod lbx;
 mod library;
 mod mcp;
