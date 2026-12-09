@@ -11,6 +11,8 @@ pub struct Settings {
     pub ai_base_url: String,
     pub ai_model: String,
     pub printer: Option<String>,
+    /// Ask the AI only on a button press instead of while typing.
+    pub ai_manual: bool,
 }
 
 fn path() -> PathBuf {

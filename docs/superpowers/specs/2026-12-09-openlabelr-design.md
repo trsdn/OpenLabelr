@@ -134,6 +134,13 @@ Etiketten verweisen ausschließlich auf Bilder der Bibliothek.
 - **Endlosrolle mit variabler Länge:** `Custom.BxH` im Brother-Treiber prüfen.
 - Testdrucke verbrauchen Etiketten; vorher ankündigen.
 
+## Zweite Ausbaustufe: Inhalt tippen, App gestaltet (freigegeben 2026-12-09)
+
+Das Erstellen war in der ersten Version nicht besser als im P-touch Editor. Deshalb:
+Eingabezeile oben, darunter Vorschlagskacheln (passende Vorlagen, eingebaute Layouts mit
+Symbol, nach 0,9 s Tipp-Pause drei KI-Entwürfe, abschaltbar), darunter der bisherige
+Editor. Bilder per ⌘V. Ändern in Worten. Eigenschaften hinter „Anpassen“.
+
 ## Abweichungen der ersten Version
 
 - Getippt wird im Textfeld unter der Vorschau, nicht im Etikett selbst.

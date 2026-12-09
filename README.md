@@ -19,8 +19,17 @@ Die Symbolschriften alter Vorlagen werden aus dem installierten P-touch Editor u
 
 ## App
 
+Oben eintippen, was aufs Etikett soll („Erdbeermarmelade, heute“). Sofort erscheinen
+fertige Vorschläge aus deinen Vorlagen und eingebauten Layouts, kurz darauf die der KI.
+**↑/↓** oder Klick wählt, **Enter** druckt, **⌘S** speichert. „gläser Apfelmus“ füllt die
+Vorlage „Gläser“ mit „Apfelmus“.
+
+Darunter liegt der Editor: Text ändern, Objekte ziehen, unter „Anpassen“ Schrift, Rahmen,
+Bilder und Symbole. **⌘V** fügt ein Bild aus der Zwischenablage ein, mit der KI lässt sich
+das Etikett auch in Worten ändern („größer“, „mit Rahmen“).
+
 Vorlage links anklicken, tippen (der Text ist markiert), **Enter** druckt,
-**Shift+Enter** macht eine neue Zeile, **⌘S** speichert. `{datum}` wird zum heutigen
+**Shift+Enter** macht eine neue Zeile. `{datum}` wird zum heutigen
 Datum, `{inhalt}` und andere Namen werden zu Eingabefeldern. Bilder, PDFs und
 `.lbx`-Dateien lassen sich ins Fenster ziehen.
 

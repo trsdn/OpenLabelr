@@ -14,6 +14,9 @@ pub struct Cli {
     /// Maschinenlesbare Ausgabe
     #[arg(long, global = true)]
     json: bool,
+    /// App mit diesem Text in der Eingabezeile öffnen
+    #[arg(long = "text", value_name = "TEXT", id = "start-text")]
+    pub start_text: Option<String>,
     #[command(subcommand)]
     pub command: Option<Cmd>,
 }

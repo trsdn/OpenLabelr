@@ -160,6 +160,15 @@ impl Renderer {
         end.ceil().clamp(36.0, 2800.0)
     }
 
+    /// A square picture of one symbol, for pickers.
+    pub fn symbol(&mut self, font: &str, code: u32, size_pt: f32) -> anyhow::Result<Bitmap> {
+        let kind = Kind::Symbol { font: font.into(), code };
+        let layer = self.object(&Object { x: 0.0, y: 0.0, w: size_pt, h: size_pt, rotation: 0.0, kind })?;
+        // The layer is transparent where there is no ink.
+        let pixels = layer.pixels().iter().map(|p| if p.alpha() > 127 { 0 } else { 255 }).collect();
+        Ok(Bitmap { width: layer.width(), height: layer.height(), pixels })
+    }
+
     pub fn render(&mut self, label: &Label) -> anyhow::Result<Bitmap> {
         label.validate()?;
         let (cw, ch) = self.canvas_pt(label)?;

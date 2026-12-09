@@ -9,6 +9,8 @@ mod ops;
 mod print;
 mod render;
 mod settings;
+mod suggest;
+mod symbols;
 
 use clap::Parser;
 
@@ -16,7 +18,7 @@ fn main() {
     let mut cli = cli::Cli::parse();
     let result = match cli.command.take() {
         Some(command) => cli::run(cli, command),
-        None => gui::run(),
+        None => gui::run(cli.start_text),
     };
     if let Err(e) = result {
         eprintln!("Fehler: {e:#}");

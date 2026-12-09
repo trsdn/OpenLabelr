@@ -18,6 +18,7 @@ cat > "$app/Info.plist" <<EOF
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$version</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSLocalNetworkUsageDescription</key><string>Für Etikett-Vorschläge von einem KI-Endpunkt in deinem Netzwerk.</string>
 </dict></plist>
 EOF
 # Developer ID if the keychain has one (or SIGN_IDENTITY), else ad hoc.
