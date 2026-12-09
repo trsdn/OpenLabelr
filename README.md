@@ -21,22 +21,42 @@ Die Symbolschriften alter Vorlagen werden aus dem installierten P-touch Editor u
 
 Oben eintippen, was aufs Etikett soll („Erdbeermarmelade, heute“). Sofort erscheinen
 fertige Vorschläge aus deinen Vorlagen und eingebauten Layouts, kurz darauf die der KI.
-**↑/↓** oder Klick wählt, **Enter** druckt, **⌘S** speichert. „gläser Apfelmus“ füllt die
-Vorlage „Gläser“ mit „Apfelmus“.
+**Pfeil hoch/runter** oder Klick wählt einen Vorschlag (in Leserichtung; links/rechts bewegen
+den Textcursor). „gläser Apfelmus“ füllt die Vorlage „Gläser“ mit „Apfelmus“. Ein „x6“ am
+Ende der Eingabe heißt sechs Stück; nach dem Druck verschwindet es aus der Zeile.
+
+**Enter** druckt nicht sofort: oben läuft ein Countdown von 2 s („Druckt in 2 s …“). **Esc**
+oder „Abbrechen“ stoppt ihn, ein zweites Enter druckt gleich, und wird das Etikett währenddessen
+geändert, entfällt der Druck. Gedruckt wird im Hintergrund („Druckt …“), das Fenster bleibt
+bedienbar; weitere Druckwünsche werden bis zum Ende ignoriert.
+
+Links wechselt man zwischen **Vorlagen** (zweispaltiges Bilderraster mit Suche, Name darunter)
+und **Verlauf**: die zuletzt gedruckten Etiketten (die letzten 50) mit Zeit und Stückzahl. Ein
+Klick lädt eines in den Editor (als unbenanntes Etikett), „Nochmal“ druckt es erneut, ebenfalls
+mit Countdown.
 
 Darunter liegt der Editor: Text ändern, Objekte ziehen, unter „Anpassen“ Schrift, Rahmen,
 Bilder und Symbole. **⌘V** fügt ein Bild aus der Zwischenablage ein, mit der KI lässt sich
 das Etikett auch in Worten ändern („größer“, „mit Rahmen“).
+
+Bilder, PDFs und `.lbx`-Dateien lassen sich ins Fenster ziehen, über „Importieren…“ öffnen oder
+(Dateien) mit ⌘V einfügen. Hat ein PDF mehrere Seiten (etwa Briefmarken), wird jede Seite ein
+Etikett: unter der Vorschau blättert man mit „<“ und „>“ („Seite 2 von 5“). **Drucken druckt alle
+Seiten**, jede in der eingestellten Stückzahl; mit „nur diese Seite“ nur die angezeigte. Wird
+etwas anderes geladen, verschwinden die Seiten. Ein PDF mit einer Seite verhält sich wie ein Bild.
+
+Tastenkürzel: **⌘N** neues Etikett (Cursor in die Eingabezeile), **⌘P** drucken (wie Enter),
+**⌘S** als Vorlage speichern, **⌘F** Vorlagen durchsuchen, **⌘1** / **⌘2** Vorlagen / Verlauf.
+Das Fenster folgt dem hellen oder dunklen Erscheinungsbild von macOS.
 
 Zwei KI-Quellen ergänzen die Vorschläge: **Apple Intelligence** auf dem Mac (ohne Netz, etwa
 1 s; sortiert Titel, Zusatz und Symbol, die Gestaltung macht die App) und optional ein
 OpenAI-kompatibler Endpunkt (eigene Entwürfe, „Ändern lassen“). In der CLI:
 `openlabelr generate "…" --apple`.
 
-Vorlage links anklicken, tippen (der Text ist markiert), **Enter** druckt,
+Vorlage links anklicken, tippen (der Text ist markiert), **Enter** druckt (nach dem Countdown),
 **Shift+Enter** macht eine neue Zeile. `{datum}` wird zum heutigen
-Datum, `{inhalt}` und andere Namen werden zu Eingabefeldern. Bilder, PDFs und
-`.lbx`-Dateien lassen sich ins Fenster ziehen.
+Datum, `{inhalt}` und andere Namen werden zu Eingabefeldern.
 
 ## CLI
 

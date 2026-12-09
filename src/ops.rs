@@ -32,7 +32,7 @@ pub fn file_labels(library: &Library, path: &Path, media_id: &str) -> anyhow::Re
 }
 
 /// The label for a picture already in the library, as large as the printable area allows.
-fn picture_label(library: &Library, file: String, media_id: &str) -> anyhow::Result<Label> {
+pub(crate) fn picture_label(library: &Library, file: String, media_id: &str) -> anyhow::Result<Label> {
     let (iw, ih) = image::image_dimensions(library.image_dir().join(&file))?;
     let m = media(media_id)?;
     let aspect = iw as f32 / ih.max(1) as f32;

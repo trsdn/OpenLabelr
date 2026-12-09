@@ -1,6 +1,7 @@
 //! One window: type what the label is for, pick a finished suggestion or edit it,
 //! press Enter. Templates left, print settings right.
 
+use crate::history;
 use crate::library::Library;
 use crate::model::{media, today, Align, Kind, Label, Object, Orientation, MEDIA, PX_PER_PT};
 use crate::ops;
@@ -32,7 +33,9 @@ pub fn run(start: Option<String>) -> anyhow::Result<()> {
         viewport: egui::ViewportBuilder::default().with_inner_size([1180.0, 760.0]).with_min_inner_size([900.0, 560.0]),
         ..Default::default()
     };
-    eframe::run_native("OpenLabelr", options, Box::new(move |_| {
+    eframe::run_native("OpenLabelr", options, Box::new(move |cc| {
+        // Follow the macOS appearance (this is egui's default; stated so it stays so).
+        cc.egui_ctx.set_theme(egui::ThemePreference::System);
         let mut app = App::new();
         if let Some(text) = start {
             app.input = text;
@@ -79,6 +82,20 @@ struct Notice {
     at: Instant,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Templates,
+    History,
+}
+
+/// What the print thread reports when it is done.
+struct Printed {
+    done: usize,
+    total: usize,
+    copies: u32,
+    error: Option<String>,
+}
+
 /// A print waiting out its countdown, with what the user saw when pressing Enter.
 struct Armed {
     deadline: Instant,
@@ -106,6 +123,8 @@ fn thumbnail(ui: &mut egui::Ui, texture: &egui::TextureHandle, room: egui::Vec2,
     let painter = ui.painter();
     painter.rect_filled(rect.expand(3.0), 4.0, egui::Color32::WHITE);
     painter.image(texture.id(), rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+    // White paper needs an edge against a light window.
+    painter.rect_stroke(rect.expand(3.0), 4.0, ui.visuals().widgets.noninteractive.bg_stroke, egui::StrokeKind::Outside);
     if selected {
         painter.rect_stroke(rect.expand(3.0), 4.0, egui::Stroke::new(3.0, egui::Color32::from_rgb(0, 122, 255)), egui::StrokeKind::Outside);
     }
@@ -124,8 +143,6 @@ struct App {
     preferred: String,
     /// The label as last taken from a tile or template; a different label is a hand-made draft.
     adopted: Label,
-    /// Tiles per row as last laid out, for the arrow keys.
-    cols: usize,
     reveal: bool,
     typed_at: Instant,
     /// Input the AI was last asked about, and its pending answer.
@@ -155,6 +172,15 @@ struct App {
     armed: Option<Armed>,
     printer_ok: Option<bool>,
     printer_rx: Option<mpsc::Receiver<bool>>,
+    tab: Tab,
+    focus_search: bool,
+    history: Vec<history::Entry>,
+    history_pictures: BTreeMap<usize, egui::TextureHandle>,
+    /// One label per page of a multi-page PDF; empty otherwise. `page` is on screen.
+    pages: Vec<Label>,
+    page: usize,
+    only_page: bool,
+    printing: Option<mpsc::Receiver<Printed>>,
     preview: Option<egui::TextureHandle>,
     /// What the preview was rendered from.
     rendered: Option<Label>,
@@ -196,6 +222,14 @@ impl App {
             armed: None,
             printer_ok: None,
             printer_rx: None,
+            tab: Tab::Templates,
+            focus_search: false,
+            history: Vec::new(),
+            history_pictures: BTreeMap::new(),
+            pages: Vec::new(),
+            page: 0,
+            only_page: false,
+            printing: None,
             preview: None,
             rendered: None,
             focus_text: false,
@@ -207,7 +241,6 @@ impl App {
             tiles: Vec::new(),
             preferred: String::new(),
             adopted: new_label("29x90"),
-            cols: 3,
             reveal: false,
             typed_at: Instant::now(),
             ai_asked: String::new(),
@@ -231,6 +264,8 @@ impl App {
         self.templates = self.library.list();
         self.stored = self.templates.iter().filter_map(|n| Some((n.clone(), self.library.load(n).ok()?))).collect();
         self.thumbnails.clear();
+        self.history = history::recent(&self.library);
+        self.history_pictures.clear();
     }
 
     /// Take a label into preview and editor without moving the keyboard focus.
@@ -542,6 +577,8 @@ impl App {
         self.values.clear();
         self.selected = self.label.objects.iter().position(|o| matches!(o.kind, Kind::Text { .. })).unwrap_or(0);
         self.series = false;
+        self.pages.clear();
+        self.only_page = false;
         self.adopted = self.label.clone();
         self.focus_text = true;
         self.delete_armed = false;
@@ -590,9 +627,13 @@ impl App {
         }
     }
 
-    /// The labels the print button produces: one, or one per line in series mode.
+    /// The labels the print button produces: every page, or one, or one per line in series mode.
     fn jobs(&self) -> Vec<Label> {
         let date = today();
+        if self.pages.len() > 1 && !self.only_page {
+            let shown = |i, page| if i == self.page { &self.label } else { page };
+            return self.pages.iter().enumerate().map(|(i, page)| shown(i, page).filled(&self.values, &date)).collect();
+        }
         let fields = self.label.fields();
         if !self.series {
             return vec![self.label.filled(&self.values, &date)];
@@ -627,9 +668,12 @@ impl App {
     }
 
     /// Enter and the button: start the countdown, or send now when it already runs.
-    fn request_print(&mut self) {
+    fn request_print(&mut self, ctx: &egui::Context) {
+        if self.printing.is_some() {
+            return;
+        }
         if self.armed.is_some() {
-            self.flush_print();
+            self.flush_print(ctx);
         } else if self.printer_ok == Some(false) {
             self.fail("Drucker nicht verbunden – ist der QL-700 eingeschaltet und per USB angeschlossen?");
         } else if self.jobs().is_empty() {
@@ -653,25 +697,69 @@ impl App {
         } else if let Some(left) = armed.deadline.checked_duration_since(Instant::now()) {
             ctx.request_repaint_after(left.min(Duration::from_millis(200)));
         } else {
-            self.flush_print();
+            self.flush_print(ctx);
         }
     }
 
-    fn flush_print(&mut self) {
+    /// Print on a thread: the queue check can take seconds. The thread makes its own
+    /// renderer and notes each printed label in the history.
+    fn flush_print(&mut self, ctx: &egui::Context) {
         self.armed = None;
         let jobs = self.jobs();
         if jobs.is_empty() {
             self.fail("Nichts zu drucken");
             return;
         }
-        for (i, job) in jobs.iter().enumerate() {
-            if let Err(e) = (self.printer)(&mut self.renderer, job, self.copies) {
-                self.fail(format!("{e:#} ({i} von {} gedruckt)", jobs.len()));
-                return;
+        let (tx, rx) = mpsc::channel();
+        let (printer, library, copies, ctx) = (self.printer, self.library.clone(), self.copies, ctx.clone());
+        std::thread::spawn(move || {
+            let mut renderer = Renderer::new(library.image_dir());
+            let (mut done, mut error) = (0, None);
+            for job in &jobs {
+                if let Err(e) = printer(&mut renderer, job, copies) {
+                    error = Some(format!("{e:#}"));
+                    break;
+                }
+                done += 1;
+                if let Err(e) = history::record(&library, job, copies) {
+                    eprintln!("Warnung: Verlauf nicht gespeichert: {e:#}");
+                }
+            }
+            let _ = tx.send(Printed { done, total: jobs.len(), copies, error });
+            ctx.request_repaint();
+        });
+        self.printing = Some(rx);
+    }
+
+    fn poll_print(&mut self) {
+        let Some(job) = &self.printing else { return };
+        match job.try_recv() {
+            Ok(printed) => self.print_done(printed),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.printing = None;
+                self.fail("Der Druck wurde unerwartet beendet");
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
+    fn print_done(&mut self, printed: Printed) {
+        self.printing = None;
+        if printed.done > 0 {
+            self.history = history::recent(&self.library);
+            self.history_pictures.clear();
+        }
+        match printed.error {
+            Some(e) => self.fail(format!("{e} ({} von {} gedruckt)", printed.done, printed.total)),
+            None => {
+                self.ok(format!("{} Etikett(en) an den Drucker geschickt", printed.total * printed.copies as usize));
+                self.copies = 1;
+                // Typing on must not set the quantity again.
+                if suggest::quantity(&self.input).1.is_some() {
+                    self.input = self.typed().to_string();
+                }
             }
         }
-        self.ok(format!("{} Etikett(en) an den Drucker geschickt", jobs.len() * self.copies as usize));
-        self.copies = 1;
     }
 
     /// Ask for the printer on a thread: the check runs external tools.
@@ -680,12 +768,17 @@ impl App {
             let (tx, rx) = mpsc::channel();
             let ctx = ctx.clone();
             std::thread::spawn(move || {
+                let mut last = None;
                 loop {
                     let ok = std::env::var_os("OPENLABELR_DRY_RUN").is_some() || crate::print::status().connected;
-                    if tx.send(ok).is_err() {
-                        break;
+                    // Wake the window only when something changed.
+                    if last != Some(ok) {
+                        last = Some(ok);
+                        if tx.send(ok).is_err() {
+                            break;
+                        }
+                        ctx.request_repaint();
                     }
-                    ctx.request_repaint();
                     std::thread::sleep(PRINTER_POLL);
                 }
             });
@@ -707,6 +800,19 @@ impl App {
                 }
                 self.ok(if warnings.is_empty() { format!("„{name}“ importiert") } else { format!("„{name}“: {}", warnings.join("; ")) });
             }
+        } else if ext == "pdf" {
+            let result = ops::file_labels(&self.library, path, &self.label.media);
+            if let Some(labels) = self.report(result) {
+                match labels.as_slice() {
+                    [] => {}
+                    [only] => {
+                        if let Some(Kind::Image { file }) = only.objects.first().map(|o| o.kind.clone()) {
+                            self.place_image(file);
+                        }
+                    }
+                    _ => self.load_pages(labels),
+                }
+            }
         } else {
             let result = self.library.add_image(path);
             if let Some(file) = self.report(result) {
@@ -715,16 +821,106 @@ impl App {
         }
     }
 
-    fn templates_panel(&mut self, ui: &mut egui::Ui) {
-        ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Suchen"));
+    /// A blank label and the cursor in the input line.
+    fn new_blank(&mut self) {
+        self.show(new_label(&self.label.media), String::new());
+        self.input.clear();
+        self.tiles.clear();
+        self.preferred.clear();
+        self.focus_input = true;
+        self.focus_text = false;
+    }
+
+    /// Put a stored or printed label in the editor, replacing whatever the input line made.
+    fn load_label(&mut self, label: Label, name: String) {
+        self.show(label, name);
+        self.input.clear();
+        self.tiles.clear();
+        self.preferred.clear();
+        self.focus_input = false;
+        self.notice = None;
+    }
+
+    /// Show the first page of a PDF and keep all of them for printing.
+    fn load_pages(&mut self, labels: Vec<Label>) {
+        let first = labels[0].clone();
+        self.load_label(first, String::new());
+        self.focus_text = false;
+        self.pages = labels;
+        self.page = 0;
+    }
+
+    fn goto_page(&mut self, page: usize) {
+        self.pages[self.page] = self.label.clone();
+        self.page = page;
+        self.label = self.pages[page].clone();
+        self.adopted = self.label.clone();
+        self.selected = 0;
+    }
+
+    /// Give the other pages the medium and orientation chosen for this one.
+    fn align_pages(&mut self) {
+        for page in self.pages.iter_mut().enumerate().filter(|(i, _)| *i != self.page).map(|(_, page)| page) {
+            let Some(Kind::Image { file }) = page.objects.first().map(|o| o.kind.clone()) else { continue };
+            let Ok(mut fresh) = ops::picture_label(&self.library, file, &self.label.media) else { continue };
+            if fresh.orientation != self.label.orientation {
+                let o = &mut fresh.objects[0];
+                std::mem::swap(&mut o.w, &mut o.h);
+                fresh.orientation = self.label.orientation;
+            }
+            *page = fresh;
+        }
+    }
+
+    fn pager(&mut self, ui: &mut egui::Ui) {
+        let total = self.pages.len();
+        if total < 2 {
+            return;
+        }
+        let mut goto = None;
         ui.horizontal(|ui| {
-            if ui.button("+ Neu").clicked() {
-                self.show(new_label(&self.label.media), String::new());
-                self.input.clear();
-                self.tiles.clear();
-                self.preferred.clear();
-                self.focus_input = true;
-                self.focus_text = false;
+            if ui.add_enabled(self.page > 0, egui::Button::new("<")).clicked() {
+                goto = Some(self.page - 1);
+            }
+            ui.label(format!("Seite {} von {total}", self.page + 1));
+            if ui.add_enabled(self.page + 1 < total, egui::Button::new(">")).clicked() {
+                goto = Some(self.page + 1);
+            }
+            if ui.checkbox(&mut self.only_page, "nur diese Seite").changed() && self.armed.is_some() {
+                self.cancel_print("Druck abgebrochen, weil sich die Auswahl geändert hat");
+            }
+        });
+        let note = if self.only_page {
+            format!("Gedruckt wird nur Seite {}.", self.page + 1)
+        } else {
+            format!("Drucken druckt alle {total} Seiten, jede {} Mal.", self.copies)
+        };
+        ui.label(egui::RichText::new(note).strong().color(ui.visuals().hyperlink_color));
+        if let Some(page) = goto {
+            self.goto_page(page);
+        }
+    }
+
+    fn side_panel(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.tab, Tab::Templates, "Vorlagen").on_hover_text("⌘1");
+            ui.selectable_value(&mut self.tab, Tab::History, "Verlauf").on_hover_text("⌘2");
+        });
+        ui.separator();
+        match self.tab {
+            Tab::Templates => self.templates_panel(ui),
+            Tab::History => self.history_panel(ui),
+        }
+    }
+
+    fn templates_panel(&mut self, ui: &mut egui::Ui) {
+        let search = ui.add(egui::TextEdit::singleline(&mut self.search).id(egui::Id::new("search")).hint_text("Suchen  ⌘F"));
+        if std::mem::take(&mut self.focus_search) {
+            search.request_focus();
+        }
+        ui.horizontal(|ui| {
+            if ui.button("+ Neu").on_hover_text("⌘N").clicked() {
+                self.new_blank();
             }
             if ui.button("Importieren…").clicked() {
                 if let Some(files) = rfd::FileDialog::new().add_filter("Vorlagen, Bilder, PDF", &["lbx", "png", "jpg", "jpeg", "bmp", "gif", "pdf"]).pick_files() {
@@ -736,36 +932,89 @@ impl App {
         });
         ui.separator();
         let needle = self.search.to_lowercase();
+        let found: Vec<&(String, Label)> = self.stored.iter().filter(|(n, _)| n.to_lowercase().contains(&needle)).collect();
+        let cell = ((ui.available_width() - ui.spacing().item_spacing.x) / 2.0).floor();
         let mut chosen = None;
         egui::ScrollArea::vertical().show(ui, |ui| {
-            for (name, label) in self.stored.iter().filter(|(n, _)| n.to_lowercase().contains(&needle)) {
-                if !self.thumbnails.contains_key(name) {
-                    if let Some(picture) = picture(ui.ctx(), &mut self.renderer, label, name) {
-                        self.thumbnails.insert(name.clone(), picture);
+            for row in found.chunks(2) {
+                ui.horizontal(|ui| {
+                    for (name, label) in row {
+                        if !self.thumbnails.contains_key(name) {
+                            if let Some(picture) = picture(ui.ctx(), &mut self.renderer, label, name) {
+                                self.thumbnails.insert(name.clone(), picture);
+                            }
+                        }
+                        let selected = *name == self.name;
+                        ui.vertical(|ui| {
+                            ui.set_width(cell);
+                            if let Some(texture) = self.thumbnails.get(name) {
+                                let r = thumbnail(ui, texture, egui::vec2(cell, 52.0), selected).on_hover_text(name);
+                                if r.clicked() {
+                                    chosen = Some(name.clone());
+                                }
+                            }
+                            let r = ui.add(egui::Label::new(egui::RichText::new(name).small().strong().color(if selected { BLUE } else { ui.visuals().text_color() })).truncate().sense(egui::Sense::click()));
+                            if r.on_hover_text(name).clicked() {
+                                chosen = Some(name.clone());
+                            }
+                        });
                     }
-                }
-                let selected = *name == self.name;
-                if let Some(texture) = self.thumbnails.get(name) {
-                    if thumbnail(ui, texture, egui::vec2(ui.available_width(), 62.0), selected).clicked() {
-                        chosen = Some(name.clone());
-                    }
-                }
-                if ui.selectable_label(selected, name).clicked() {
-                    chosen = Some(name.clone());
-                }
-                ui.add_space(6.0);
+                });
             }
         });
         if let Some(name) = chosen {
             let result = self.library.load(&name);
             if let Some(label) = self.report(result) {
-                self.show(label, name);
-                self.input.clear();
-                self.tiles.clear();
-                self.preferred.clear();
-                self.focus_input = false;
-                self.notice = None;
+                self.load_label(label, name);
             }
+        }
+    }
+
+    fn history_panel(&mut self, ui: &mut egui::Ui) {
+        if self.history.is_empty() {
+            ui.label("Noch nichts gedruckt.");
+            return;
+        }
+        const ROW: f32 = 92.0;
+        let mut chosen = None;
+        let mut again = None;
+        egui::ScrollArea::vertical().show_rows(ui, ROW, self.history.len(), |ui, rows| {
+            for i in rows {
+                let entry = &self.history[i];
+                if !self.history_pictures.contains_key(&i) {
+                    if let Some(picture) = picture(ui.ctx(), &mut self.renderer, &entry.label, &format!("history-{i}")) {
+                        self.history_pictures.insert(i, picture);
+                    }
+                }
+                ui.allocate_ui(egui::vec2(ui.available_width(), ROW), |ui| {
+                    ui.vertical(|ui| {
+                        if let Some(texture) = self.history_pictures.get(&i) {
+                            let r = thumbnail(ui, texture, egui::vec2(ui.available_width(), 54.0), false).on_hover_text(history::title(&entry.label));
+                            chosen = chosen.or(r.clicked().then_some(i));
+                        }
+                        ui.horizontal(|ui| {
+                            let copies = if entry.copies > 1 { format!(" · x{}", entry.copies) } else { String::new() };
+                            ui.label(egui::RichText::new(format!("{}{copies}", entry.printed_at)).small());
+                            if ui.small_button("Nochmal").clicked() {
+                                again = Some(i);
+                            }
+                        });
+                    });
+                });
+            }
+        });
+        if let Some(i) = chosen.or(again) {
+            self.open_entry(i, again.is_some(), ui.ctx());
+        }
+    }
+
+    /// Load a printed label into the editor; `again` also starts the print countdown.
+    fn open_entry(&mut self, index: usize, again: bool, ctx: &egui::Context) {
+        let entry = self.history[index].clone();
+        self.load_label(entry.label, String::new());
+        if again {
+            self.copies = entry.copies;
+            self.request_print(ctx);
         }
     }
 
@@ -955,6 +1204,9 @@ impl App {
         if layout_changed && !pinned {
             self.adopted = self.label.clone();
         }
+        if layout_changed && self.pages.len() > 1 {
+            self.align_pages();
+        }
         if media_changed && !self.input.is_empty() {
             self.propose(pinned);
         }
@@ -993,14 +1245,19 @@ impl App {
         ui.checkbox(&mut self.series, "Serie: je Zeile ein Etikett");
         let waiting = self.armed.is_some();
         let connected = self.printer_ok != Some(false);
-        let text = if waiting {
-            "Abbrechen  (Esc)"
-        } else if connected {
-            "Drucken  (Enter)"
+        let busy = self.printing.is_some();
+        let text = if busy {
+            "Druckt …".to_string()
+        } else if waiting {
+            "Abbrechen  (Esc)".into()
+        } else if !connected {
+            "Drucker nicht verbunden".into()
+        } else if self.pages.len() > 1 && !self.only_page {
+            format!("Alle {} Seiten drucken  (Enter)", self.pages.len())
         } else {
-            "Drucker nicht verbunden"
+            "Drucken  (Enter)".into()
         };
-        let clicked = ui.add_enabled(connected, egui::Button::new(text).min_size(egui::vec2(ui.available_width(), 34.0))).clicked();
+        let clicked = ui.add_enabled(connected && !busy, egui::Button::new(text).min_size(egui::vec2(ui.available_width(), 34.0))).clicked();
         if !connected {
             ui.small("QL-700 einschalten und per USB anschließen.");
         }
@@ -1008,7 +1265,7 @@ impl App {
             if waiting {
                 self.cancel_print("Druck abgebrochen");
             } else {
-                self.request_print();
+                self.request_print(ui.ctx());
             }
         }
 
@@ -1044,32 +1301,46 @@ impl App {
         });
     }
 
-    /// Arrow keys walk the grid while the input line has focus.
+    /// Up and down step through the tiles in reading order while the input line has focus;
+    /// left and right stay with the text cursor.
     fn arrow_keys(&mut self, ui: &egui::Ui) {
-        let (dx, dy) = ui.input_mut(|i| {
+        let step = ui.input_mut(|i| {
             if !i.modifiers.is_none() {
-                return (0, 0);
+                return 0;
             }
-            let mut pressed = |key| i.consume_key(Modifiers::NONE, key) as isize;
-            (pressed(Key::ArrowRight) - pressed(Key::ArrowLeft), pressed(Key::ArrowDown) - pressed(Key::ArrowUp))
+            i.consume_key(Modifiers::NONE, Key::ArrowDown) as isize - i.consume_key(Modifiers::NONE, Key::ArrowUp) as isize
         });
-        let slots = self.slots();
-        let current = self.chosen();
-        let Some(mut at) = slots.iter().position(|s| matches!(s, Slot::Tile(i) if Some(*i) == current)) else { return };
-        let step = if dx != 0 { dx } else { dy * self.cols as isize };
         if step == 0 {
             return;
         }
-        // Skip places still waiting for their answer.
-        loop {
-            let next = at as isize + step;
-            let Some(slot) = usize::try_from(next).ok().and_then(|n| slots.get(n)) else { return };
-            at = next as usize;
-            if let Slot::Tile(i) = slot {
-                self.choose(*i);
-                self.reveal = true;
-                return;
-            }
+        let order: Vec<usize> = self.slots().iter().filter_map(|s| if let Slot::Tile(i) = s { Some(*i) } else { None }).collect();
+        let Some(at) = order.iter().position(|i| Some(*i) == self.chosen()) else { return };
+        if let Some(next) = at.checked_add_signed(step).and_then(|n| order.get(n)) {
+            self.choose(*next);
+            self.reveal = true;
+        }
+    }
+
+    /// ⌘S save, ⌘N new, ⌘P print, ⌘F search templates, ⌘1 and ⌘2 switch the side tab.
+    fn shortcuts(&mut self, ui: &egui::Ui) {
+        let shortcut = |key| ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, key));
+        let (save, new, print, find, templates, history) =
+            (shortcut(Key::S), shortcut(Key::N), shortcut(Key::P), shortcut(Key::F), shortcut(Key::Num1), shortcut(Key::Num2));
+        if save {
+            self.save();
+        }
+        if new {
+            self.new_blank();
+        }
+        if print {
+            self.request_print(ui.ctx());
+        }
+        if find || templates {
+            self.tab = Tab::Templates;
+            self.focus_search = find;
+        }
+        if history {
+            self.tab = Tab::History;
         }
     }
 
@@ -1100,7 +1371,7 @@ impl App {
                 self.input_changed();
             }
             if field.lost_focus() && enter && !self.input.trim().is_empty() {
-                self.request_print();
+                self.request_print(ui.ctx());
                 field.request_focus();
             }
             if button && ui.button("KI fragen").clicked() && !self.typed().trim().is_empty() && self.ai_job.is_none() {
@@ -1113,7 +1384,7 @@ impl App {
         });
         if self.pinned() && !self.typed().trim().is_empty() {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Entwurf angepasst – die Eingabe oben ändert ihn nicht mehr.").color(BLUE));
+                ui.label(egui::RichText::new("Entwurf angepasst – die Eingabe oben ändert ihn nicht mehr.").color(ui.visuals().hyperlink_color));
                 if ui.button("Neu vorschlagen").clicked() {
                     self.propose(false);
                 }
@@ -1130,7 +1401,6 @@ impl App {
         }
         let gap = ui.spacing().item_spacing;
         let cols = (((ui.available_width() + gap.x) / (TILE.x + gap.x)) as usize).max(1);
-        self.cols = cols;
         let cell = TILE.y + gap.y + ui.text_style_height(&egui::TextStyle::Small);
         let selected = self.chosen();
         let reveal = std::mem::take(&mut self.reveal);
@@ -1156,7 +1426,8 @@ impl App {
                             }
                             Slot::Pending(name) => {
                                 let (area, _) = ui.allocate_exact_size(TILE, egui::Sense::hover());
-                                ui.painter().rect_filled(area, 4.0, ui.visuals().faint_bg_color);
+                                ui.painter().rect_filled(area, 4.0, ui.visuals().widgets.inactive.weak_bg_fill);
+                                ui.painter().rect_stroke(area, 4.0, ui.visuals().widgets.noninteractive.bg_stroke, egui::StrokeKind::Inside);
                                 ui.put(egui::Rect::from_center_size(area.center(), egui::vec2(24.0, 24.0)), egui::Spinner::new());
                                 ui.small(*name);
                             }
@@ -1165,7 +1436,7 @@ impl App {
                 });
             }
         });
-        ui.small("Pfeiltasten oder Klick wählen · Enter druckt nach 2 s · ⌘S speichert als Vorlage");
+        ui.small("Pfeil hoch/runter oder Klick wählt · Enter druckt nach 2 s · ⌘S speichert als Vorlage");
         if let Some(i) = clicked {
             self.choose(i);
         }
@@ -1207,12 +1478,14 @@ impl App {
         }
         let Some(texture) = &self.preview else { return };
         let size = texture.size_vec2();
-        let room = egui::vec2(ui.available_width() - 24.0, (ui.available_height() - 190.0).max(90.0));
+        let pager = if self.pages.len() > 1 { 56.0 } else { 0.0 };
+        let room = egui::vec2(ui.available_width() - 24.0, (ui.available_height() - 190.0 - pager).max(90.0));
         let scale = (room.x / size.x).min(room.y / size.y).min(1.0);
         let (area, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), size.y * scale + 24.0), egui::Sense::click_and_drag());
         let rect = egui::Rect::from_center_size(area.center(), size * scale);
         let painter = ui.painter();
         painter.rect_filled(rect.expand(6.0), 8.0, egui::Color32::WHITE);
+        painter.rect_stroke(rect.expand(6.0), 8.0, ui.visuals().widgets.noninteractive.bg_stroke, egui::StrokeKind::Outside);
         painter.image(texture.id(), rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
 
         // Screen points per label point.
@@ -1249,6 +1522,7 @@ impl App {
                 painter.circle_filled(r.max, 5.0, egui::Color32::from_rgb(0, 122, 255));
             }
         }
+        self.pager(ui);
     }
 
     /// One fixed-height place for the countdown and for messages, so nothing jumps.
@@ -1265,6 +1539,11 @@ impl App {
                         ui.label(egui::RichText::new("Enter druckt sofort").color(egui::Color32::WHITE));
                     });
                 });
+            } else if self.printing.is_some() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(egui::RichText::new("Druckt …").heading());
+                });
             } else if let Some(notice) = &self.notice {
                 let mut close = false;
                 ui.horizontal(|ui| {
@@ -1272,7 +1551,7 @@ impl App {
                         let (dot, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
                         ui.painter().circle_filled(dot.center(), 8.0, RED);
                         ui.painter().text(dot.center(), egui::Align2::CENTER_CENTER, "!", egui::FontId::proportional(12.0), egui::Color32::WHITE);
-                        egui::RichText::new(&notice.text).color(RED)
+                        egui::RichText::new(&notice.text).color(ui.visuals().error_fg_color)
                     } else {
                         egui::RichText::new(&notice.text)
                     };
@@ -1332,7 +1611,7 @@ impl App {
             print |= enter && r.has_focus();
         }
         if print {
-            self.request_print();
+            self.request_print(ui.ctx());
         }
     }
 }
@@ -1340,6 +1619,7 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_printer(ui.ctx());
+        self.poll_print();
         self.poll_apple(ui.ctx());
         self.poll_ai(ui.ctx());
         if self.armed.is_some() && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
@@ -1363,11 +1643,9 @@ impl eframe::App for App {
         for file in dropped {
             self.open_file(&file);
         }
-        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S)) {
-            self.save();
-        }
+        self.shortcuts(ui);
 
-        egui::Panel::left("templates").default_size(200.0).show(ui, |ui| self.templates_panel(ui));
+        egui::Panel::left("templates").default_size(200.0).show(ui, |ui| self.side_panel(ui));
         egui::Panel::right("properties").default_size(250.0).show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| self.properties_panel(ui));
         });
@@ -1385,20 +1663,36 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
+    use std::sync::{Mutex, PoisonError};
 
-    thread_local! {
-        /// What the fake printer received; every test runs on its own thread.
-        static SENT: RefCell<Vec<(Label, u32)>> = const { RefCell::new(Vec::new()) };
-    }
+    /// What the fake printer received. Printing runs on a worker thread, so this is shared
+    /// between tests; each one looks only at labels with its own marker text.
+    static SENT: Mutex<Vec<(Label, u32)>> = Mutex::new(Vec::new());
+    /// Held by a test to keep `slow` waiting.
+    static GATE: Mutex<()> = Mutex::new(());
 
     fn fake(_: &mut Renderer, label: &Label, copies: u32) -> anyhow::Result<String> {
-        SENT.with(|s| s.borrow_mut().push((label.clone(), copies)));
+        SENT.lock().unwrap_or_else(PoisonError::into_inner).push((label.clone(), copies));
         Ok(String::new())
     }
 
-    fn sent() -> Vec<(Label, u32)> {
-        SENT.with(|s| s.borrow().clone())
+    fn slow(renderer: &mut Renderer, label: &Label, copies: u32) -> anyhow::Result<String> {
+        drop(GATE.lock().unwrap_or_else(PoisonError::into_inner));
+        fake(renderer, label, copies)
+    }
+
+    fn all_text(label: &Label) -> String {
+        label.objects.iter().filter_map(|o| if let Kind::Text { text, .. } = &o.kind { Some(text.as_str()) } else { None }).collect::<Vec<_>>().join(" ")
+    }
+
+    fn sent(marker: &str) -> Vec<(Label, u32)> {
+        SENT.lock().unwrap_or_else(PoisonError::into_inner).iter().filter(|(l, _)| all_text(l).contains(marker)).cloned().collect()
+    }
+
+    /// Block until the print thread has answered, then handle the answer like the UI does.
+    fn wait(app: &mut App) {
+        let printed = app.printing.as_ref().expect("a print is running").recv_timeout(Duration::from_secs(30)).expect("print result");
+        app.print_done(printed);
     }
 
     fn app(name: &str) -> App {
@@ -1449,9 +1743,10 @@ mod tests {
         assert!(app.armed.is_none(), "Shift+Enter must not print");
         run(&mut app, none, vec![press(Key::Enter, false, none), egui::Event::Text("2026".into())]);
         run(&mut app, none, vec![enter()]);
-        assert!(app.armed.is_some() && sent().is_empty(), "Enter only starts the countdown");
+        assert!(app.armed.is_some() && sent("2026").is_empty(), "Enter only starts the countdown");
         run(&mut app, none, vec![press(Key::Enter, false, none), enter()]);
-        let printed = sent();
+        wait(&mut app);
+        let printed = sent("2026");
         assert_eq!(printed.len(), 1);
         assert_eq!(text_of(&printed[0].0), "Apfelmus\n2026");
     }
@@ -1463,22 +1758,50 @@ mod tests {
         compose(&ctx, &mut app, vec![]);
         compose(&ctx, &mut app, vec![egui::Event::Text("Erdbeermarmelade, heute".into())]);
         assert!(app.tiles.len() >= 4);
-        compose(&ctx, &mut app, vec![press(Key::ArrowRight, true, Modifiers::NONE)]);
+        let down = |ctx: &egui::Context, app: &mut App| {
+            compose(ctx, app, vec![press(Key::ArrowDown, true, Modifiers::NONE)]);
+            compose(ctx, app, vec![press(Key::ArrowDown, false, Modifiers::NONE)]);
+        };
+        down(&ctx, &mut app);
         assert_eq!(app.chosen(), Some(1));
         assert_eq!(app.label, app.tiles[1].label);
-        // Down moves a whole row, if there is one.
-        let below = 1 + app.cols;
-        compose(&ctx, &mut app, vec![press(Key::ArrowRight, false, Modifiers::NONE), press(Key::ArrowDown, true, Modifiers::NONE)]);
-        assert_eq!(app.chosen(), Some(if below < app.tiles.len() { below } else { 1 }));
-        compose(&ctx, &mut app, vec![press(Key::ArrowDown, false, Modifiers::NONE), press(Key::ArrowUp, true, Modifiers::NONE)]);
+        down(&ctx, &mut app);
+        assert_eq!(app.chosen(), Some(2));
+        compose(&ctx, &mut app, vec![press(Key::ArrowUp, true, Modifiers::NONE)]);
         assert_eq!(app.chosen(), Some(1));
         compose(&ctx, &mut app, vec![press(Key::Enter, true, Modifiers::NONE)]);
-        assert!(app.armed.is_some() && sent().is_empty());
+        assert!(app.armed.is_some() && sent("Erdbeermarmelade").is_empty());
         compose(&ctx, &mut app, vec![press(Key::Enter, false, Modifiers::NONE), enter()]);
-        let printed = sent();
+        wait(&mut app);
+        let printed = sent("Erdbeermarmelade");
         assert_eq!(printed.len(), 1);
         assert!(matches!(&printed[0].0.objects[0].kind, Kind::Text { text, .. } if text == "Erdbeermarmelade"));
         assert!(matches!(&printed[0].0.objects[1].kind, Kind::Text { text, .. } if !text.contains('{')), "date is filled in");
+    }
+
+    #[test]
+    fn only_up_and_down_pick_tiles_and_placeholders_are_skipped() {
+        let mut app = app("arrows");
+        app.settings.ai_base_url = "http://localhost:1/v1".into();
+        app.settings.ai_model = "m".into();
+        let ctx = egui::Context::default();
+        compose(&ctx, &mut app, vec![]);
+        compose(&ctx, &mut app, vec![egui::Event::Text("Marmeladenglas".into())]);
+        assert!(app.slots().iter().any(|s| matches!(s, Slot::Pending(_))), "the AI is still expected");
+        assert_eq!(app.chosen(), Some(0));
+        // Left and right belong to the text cursor.
+        for key in [Key::ArrowRight, Key::ArrowLeft] {
+            compose(&ctx, &mut app, vec![press(key, true, Modifiers::NONE)]);
+            assert_eq!(app.chosen(), Some(0));
+        }
+        // Down walks every tile, then stays on the last one instead of entering a placeholder.
+        for _ in 0..app.tiles.len() + 2 {
+            compose(&ctx, &mut app, vec![press(Key::ArrowDown, true, Modifiers::NONE)]);
+            compose(&ctx, &mut app, vec![press(Key::ArrowDown, false, Modifiers::NONE)]);
+        }
+        assert_eq!(app.chosen(), Some(app.tiles.len() - 1));
+        compose(&ctx, &mut app, vec![press(Key::ArrowUp, true, Modifiers::NONE)]);
+        assert_eq!(app.chosen(), Some(app.tiles.len() - 2));
     }
 
     #[test]
@@ -1488,39 +1811,171 @@ mod tests {
         app.input = "Kiste x6".into();
         app.input_changed();
         assert_eq!((app.copies, app.typed()), (6, "Kiste"));
-        app.request_print();
+        app.request_print(&ctx);
         app.tick_print(&ctx);
-        assert!(sent().is_empty(), "still counting");
+        assert!(sent("Kiste").is_empty(), "still counting");
         app.armed.as_mut().unwrap().deadline = Instant::now();
         app.tick_print(&ctx);
-        assert_eq!(sent().len(), 1);
-        assert_eq!(sent()[0].1, 6);
-        assert_eq!(app.copies, 1);
         assert!(app.armed.is_none());
+        wait(&mut app);
+        assert_eq!(sent("Kiste").len(), 1);
+        assert_eq!(sent("Kiste")[0].1, 6);
+        assert_eq!(app.copies, 1);
         assert!(matches!(&app.notice, Some(n) if !n.error));
+        // The quantity is gone from the input line, so typing on keeps one copy.
+        assert_eq!(app.input, "Kiste");
+        app.input.push_str("nlager");
+        app.input_changed();
+        assert_eq!(app.copies, 1);
+    }
+
+    #[test]
+    fn a_failed_print_keeps_quantity_and_says_how_far_it_got() {
+        fn broken(_: &mut Renderer, _: &Label, _: u32) -> anyhow::Result<String> {
+            anyhow::bail!("Papier alle")
+        }
+        let mut app = app("failed");
+        app.printer = broken;
+        let ctx = egui::Context::default();
+        app.input = "Defekt x4".into();
+        app.input_changed();
+        app.request_print(&ctx);
+        app.flush_print(&ctx);
+        wait(&mut app);
+        assert_eq!((app.input.as_str(), app.copies), ("Defekt x4", 4));
+        assert!(matches!(&app.notice, Some(n) if n.error && n.text.contains("Papier alle") && n.text.contains("0 von 1")));
+        assert!(app.history.is_empty());
+    }
+
+    #[test]
+    fn printing_runs_in_the_background_and_ignores_requests_meanwhile() {
+        let mut app = app("async");
+        app.printer = slow;
+        let ctx = egui::Context::default();
+        app.label = Label::text("29x90", "Asynchron").unwrap();
+        let gate = GATE.lock().unwrap_or_else(PoisonError::into_inner);
+        app.flush_print(&ctx);
+        assert!(app.printing.is_some());
+        app.poll_print();
+        assert!(app.printing.is_some() && sent("Asynchron").is_empty(), "the window is not waiting for the printer");
+        app.request_print(&ctx);
+        assert!(app.armed.is_none(), "a second request is ignored while printing");
+        drop(gate);
+        wait(&mut app);
+        assert_eq!(sent("Asynchron").len(), 1);
+        assert!(app.printing.is_none() && matches!(&app.notice, Some(n) if !n.error));
+    }
+
+    #[test]
+    fn printed_labels_land_in_the_history_with_their_copies() {
+        let mut app = app("history");
+        let ctx = egui::Context::default();
+        assert!(app.history.is_empty());
+        app.label = Label::text("29x90", "Chronik Eins").unwrap();
+        app.copies = 3;
+        app.flush_print(&ctx);
+        wait(&mut app);
+        app.label = Label::text("29x90", "Chronik Zwei").unwrap();
+        app.flush_print(&ctx);
+        wait(&mut app);
+        let on_disk = history::recent(&app.library);
+        assert_eq!(app.history, on_disk);
+        assert_eq!(on_disk.len(), 2);
+        assert_eq!((history::title(&on_disk[0].label), on_disk[0].copies), ("Chronik Zwei".into(), 1));
+        assert_eq!((history::title(&on_disk[1].label), on_disk[1].copies), ("Chronik Eins".into(), 3));
+    }
+
+    #[test]
+    fn again_from_the_history_goes_through_the_countdown() {
+        let mut app = app("again");
+        let ctx = egui::Context::default();
+        app.label = Label::text("29x90", "Nochmal Ding").unwrap();
+        app.copies = 2;
+        app.flush_print(&ctx);
+        wait(&mut app);
+        app.tab = Tab::History;
+        app.new_blank();
+        frame(&ctx, Modifiers::NONE, vec![], |ui| app.history_panel(ui));
+        assert_eq!(app.input, "");
+        app.open_entry(0, false, &ctx);
+        assert!(app.armed.is_none() && app.name.is_empty() && !app.pinned());
+        assert_eq!(text_of(&app.label), "Nochmal Ding");
+        app.new_blank();
+        app.open_entry(0, true, &ctx);
+        assert_eq!((app.copies, text_of(&app.label)), (2, "Nochmal Ding"));
+        assert!(app.armed.is_some() && sent("Nochmal Ding").len() == 1, "armed, not yet sent again");
+    }
+
+    #[test]
+    fn multi_page_pdf_prints_every_page_or_only_the_current_one() {
+        let mut app = app("pages");
+        let ctx = egui::Context::default();
+        let pages: Vec<Label> = (1..=3).map(|i| Label::text("29x90", &format!("Mehrseitig {i}")).unwrap()).collect();
+        app.load_pages(pages);
+        app.copies = 2;
+        app.goto_page(1);
+        assert_eq!(text_of(&app.label), "Mehrseitig 2");
+        app.flush_print(&ctx);
+        wait(&mut app);
+        let texts: Vec<_> = sent("Mehrseitig").iter().map(|(l, c)| (all_text(l), *c)).collect();
+        assert_eq!(texts, [("Mehrseitig 1".to_string(), 2), ("Mehrseitig 2".into(), 2), ("Mehrseitig 3".into(), 2)]);
+        assert_eq!(app.history.len(), 3);
+
+        app.only_page = true;
+        app.copies = 1;
+        app.goto_page(2);
+        app.flush_print(&ctx);
+        wait(&mut app);
+        let texts: Vec<_> = sent("Mehrseitig").iter().skip(3).map(|(l, c)| (all_text(l), *c)).collect();
+        assert_eq!(texts, [("Mehrseitig 3".to_string(), 1)]);
+
+        // Anything else loaded takes the pages away.
+        app.show(new_label("29x90"), String::new());
+        assert!(app.pages.is_empty() && !app.only_page);
+    }
+
+    #[test]
+    fn shortcuts_switch_tabs_start_new_labels_and_print() {
+        let mut app = app("shortcuts");
+        let ctx = egui::Context::default();
+        let command = Modifiers::COMMAND;
+        let press_command = |app: &mut App, key| frame(&ctx, command, vec![press(key, true, command)], |ui| app.shortcuts(ui));
+        press_command(&mut app, Key::Num2);
+        assert!(app.tab == Tab::History);
+        press_command(&mut app, Key::F);
+        assert!(app.tab == Tab::Templates && app.focus_search);
+        press_command(&mut app, Key::Num2);
+        press_command(&mut app, Key::Num1);
+        assert!(app.tab == Tab::Templates);
+        app.input = "alt".into();
+        app.focus_input = false;
+        press_command(&mut app, Key::N);
+        assert!(app.input.is_empty() && app.focus_input);
+        press_command(&mut app, Key::P);
+        assert!(app.armed.is_some());
     }
 
     #[test]
     fn cancel_and_edits_stop_the_countdown() {
         let mut app = app("cancel");
         let ctx = egui::Context::default();
-        app.input = "Kiste".into();
+        app.input = "Kistchen".into();
         app.input_changed();
-        app.request_print();
+        app.request_print(&ctx);
         app.cancel_print("Druck abgebrochen");
-        app.request_print();
+        app.request_print(&ctx);
         assert!(app.armed.is_some());
         app.cancel_print("Druck abgebrochen");
         assert!(app.armed.is_none());
         // A label changed during the countdown is not sent.
-        app.request_print();
+        app.request_print(&ctx);
         app.armed.as_mut().unwrap().deadline = Instant::now();
         app.label.objects[0].x += 1.0;
         app.tick_print(&ctx);
-        assert!(app.armed.is_none() && sent().is_empty());
+        assert!(app.armed.is_none() && app.printing.is_none() && sent("Kistchen").is_empty());
         // A missing printer blocks the countdown.
         app.printer_ok = Some(false);
-        app.request_print();
+        app.request_print(&ctx);
         assert!(app.armed.is_none() && matches!(&app.notice, Some(n) if n.error));
     }
 

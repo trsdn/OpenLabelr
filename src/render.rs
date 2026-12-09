@@ -347,14 +347,17 @@ fn draw_image(layer: &mut Pixmap, img: &image::DynamicImage) {
             luma(p[0], p[1], p[2]) * a + 255.0 * (1.0 - a)
         })
         .collect();
-    // Floyd–Steinberg; pure black/white art passes through unchanged.
+    // Line art (stamps, codes, text) has few mid-greys, only on smoothed edges. Dithering
+    // would fray those edges, so it gets a clean threshold; photos are dithered.
+    let mid = gray.iter().filter(|g| (64.0..192.0).contains(*g)).count();
+    let line_art = mid * 8 < gray.len();
     let (x0, y0) = ((w - sw) / 2, (h - sh) / 2);
     let pixels = layer.pixels_mut();
     for y in 0..sh {
         for x in 0..sw {
             let i = (y * sw + x) as usize;
             let new = if gray[i] < 128.0 { 0.0 } else { 255.0 };
-            let err = gray[i] - new;
+            let err = if line_art { 0.0 } else { gray[i] - new };
             for (dx, dy, f) in [(1i64, 0i64, 7.0), (-1, 1, 3.0), (0, 1, 5.0), (1, 1, 1.0)] {
                 let (nx, ny) = (x as i64 + dx, y as i64 + dy);
                 if nx >= 0 && nx < sw as i64 && ny < sh as i64 {
@@ -429,6 +432,21 @@ mod tests {
             let error = renderer().render(&label).err().expect(file);
             assert!(error.to_string().contains("nicht in der Bibliothek"), "{file}: {error}");
         }
+    }
+
+    #[test]
+    fn line_art_gets_clean_edges_and_photos_are_dithered() {
+        let ink = |img: image::GrayImage| {
+            let mut layer = Pixmap::new(40, 40).unwrap();
+            draw_image(&mut layer, &image::DynamicImage::ImageLuma8(img));
+            layer.pixels().iter().filter(|p| p.alpha() > 0).count()
+        };
+        // Black left half with one column of smoothed edge: the light edge stays white.
+        let art = image::GrayImage::from_fn(40, 40, |x, _| image::Luma([if x < 20 { 0 } else if x == 20 { 150 } else { 255 }]));
+        assert_eq!(ink(art), 20 * 40);
+        // Even mid-grey becomes a pattern of about half the dots.
+        let photo = image::GrayImage::from_pixel(40, 40, image::Luma([128]));
+        assert!((600..1000).contains(&ink(photo)));
     }
 
     #[test]

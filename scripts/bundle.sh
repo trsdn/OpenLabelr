@@ -5,8 +5,9 @@ cd "$(dirname "$0")/.."
 cargo build --release
 app=dist/OpenLabelr.app/Contents
 rm -rf dist/OpenLabelr.app
-mkdir -p "$app/MacOS"
+mkdir -p "$app/MacOS" "$app/Resources"
 cp target/release/openlabelr "$app/MacOS/openlabelr"
+cp assets/OpenLabelr.icns "$app/Resources/OpenLabelr.icns"
 # Apple Intelligence helper; left out if this toolchain cannot build it.
 if swiftc -O -parse-as-library apple/openlabelr-apple.swift -o "$app/MacOS/openlabelr-apple"; then
   helper="$app/MacOS/openlabelr-apple"
@@ -26,6 +27,7 @@ cat > "$app/Info.plist" <<EOF
   <key>CFBundleIdentifier</key><string>app.openlabelr</string>
   <key>CFBundleExecutable</key><string>openlabelr</string>
   <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleIconFile</key><string>OpenLabelr</string>
   <key>CFBundleShortVersionString</key><string>$version</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSLocalNetworkUsageDescription</key><string>Für Etikett-Vorschläge von einem KI-Endpunkt in deinem Netzwerk.</string>
