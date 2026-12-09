@@ -6,7 +6,8 @@ Fenster, dazu CLI, MCP-Server und Etikett-Erzeugung per KI.
 ## Bauen
 
 ```sh
-./scripts/bundle.sh      # -> dist/OpenLabelr.app
+./scripts/bundle.sh            # -> dist/OpenLabelr.app, signiert
+./scripts/bundle.sh --install  # zusätzlich nach /Applications
 cargo test
 ```
 

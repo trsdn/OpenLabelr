@@ -20,5 +20,17 @@ cat > "$app/Info.plist" <<EOF
   <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 EOF
-codesign --force --sign - dist/OpenLabelr.app
+# Developer ID if the keychain has one (or SIGN_IDENTITY), else ad hoc.
+identity=${SIGN_IDENTITY:-$(security find-identity -v -p codesigning | sed -n 's/.*"\(Developer ID Application: .*\)"/\1/p' | head -1)}
+if [ -n "$identity" ]; then
+  codesign --force --options runtime --timestamp --sign "$identity" dist/OpenLabelr.app
+else
+  codesign --force --sign - dist/OpenLabelr.app
+fi
+codesign --verify --strict dist/OpenLabelr.app
+if [ "${1:-}" = "--install" ]; then
+  rm -rf /Applications/OpenLabelr.app
+  ditto dist/OpenLabelr.app /Applications/OpenLabelr.app
+  echo "installiert: /Applications/OpenLabelr.app"
+fi
 echo "dist/OpenLabelr.app"
