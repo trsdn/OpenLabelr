@@ -117,6 +117,9 @@ openlabelr mcp
 Vorschlag zum Schutz vor Etikettenverschwendung: `print_label` druckt bis 20 Stück direkt,
 darüber nur mit ausdrücklichem `confirm: true`.
 
+Dateizugriff über MCP: nur `<Bibliothek>/inbox` und beim Start freigegebene Ordner;
+Etiketten verweisen ausschließlich auf Bilder der Bibliothek.
+
 ## Fehlerfälle
 
 - Drucker aus oder nicht erreichbar: klare Meldung, kein stilles Einreihen in die Warteschlange.

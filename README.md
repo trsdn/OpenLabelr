@@ -50,6 +50,10 @@ claude mcp add openlabelr -- /Pfad/zu/openlabelr mcp
 Werkzeuge: `list_templates`, `get_template`, `save_template`, `render_preview`,
 `print_label` (ab 21 Stück nur mit `confirm`), `printer_status`.
 
+Dateien nimmt der MCP-Server nur aus `<Bibliothek>/inbox` an. Weitere Ordner gibt man
+beim Einrichten frei: `openlabelr mcp --allow-files ~/Downloads`. Etiketten dürfen nur
+Bilder aus der Bibliothek verwenden.
+
 ## Bibliothek
 
 `~/Documents/OpenLabelr` (umstellbar mit `openlabelr config --library <ordner>` oder

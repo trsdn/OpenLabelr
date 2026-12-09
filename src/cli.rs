@@ -84,7 +84,11 @@ pub enum Cmd {
     /// Drucker prüfen
     Status,
     /// MCP-Server über stdio starten
-    Mcp,
+    Mcp {
+        /// Ordner, aus dem der Client Dateien drucken darf (mehrfach möglich)
+        #[arg(long, value_name = "ORDNER")]
+        allow_files: Vec<PathBuf>,
+    },
 }
 
 fn source(from: From) -> anyhow::Result<Source> {
@@ -180,7 +184,7 @@ pub fn run(cli: Cli, command: Cmd) -> anyhow::Result<()> {
                 serde_json::to_value(&st)?,
             );
         }
-        Cmd::Mcp => crate::mcp::serve(std::io::stdin().lock(), std::io::stdout().lock(), library)?,
+        Cmd::Mcp { allow_files } => crate::mcp::serve(std::io::stdin().lock(), std::io::stdout().lock(), library, allow_files)?,
     }
     Ok(())
 }

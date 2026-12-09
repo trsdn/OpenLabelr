@@ -214,7 +214,7 @@ impl Renderer {
             }
             Kind::Rect { stroke, radius } => stroke_rect(&mut layer, stroke * PX_PER_PT, radius * PX_PER_PT),
             Kind::Image { file } => {
-                let path = self.image_path(file);
+                let path = self.image_path(file)?;
                 let img = image::open(&path).map_err(|e| anyhow::anyhow!("Bild {}: {e}", path.display()))?;
                 draw_image(&mut layer, &img);
             }
@@ -222,9 +222,10 @@ impl Renderer {
         Ok(layer)
     }
 
-    pub fn image_path(&self, file: &str) -> PathBuf {
-        let p = Path::new(file);
-        if p.is_absolute() { p.into() } else { self.image_dir.join(p) }
+    /// Labels may only name pictures in the library, never other files.
+    fn image_path(&self, file: &str) -> anyhow::Result<PathBuf> {
+        anyhow::ensure!(crate::library::is_plain_name(file), "Bild „{file}“ liegt nicht in der Bibliothek");
+        Ok(self.image_dir.join(file))
     }
 
     fn draw_text(&mut self, layer: &mut Pixmap, spec: &TextSpec, size: f32, align: Align) {
@@ -409,6 +410,16 @@ mod tests {
     fn short_word_on_wide_tape_stays_short() {
         let b = renderer().render(&Label::text("62", "Apfelmus").unwrap()).unwrap();
         assert!(b.width < 1500, "{} dots", b.width);
+    }
+
+    #[test]
+    fn labels_cannot_read_files_outside_the_library() {
+        for file in ["/etc/hosts", "../secret.png", "a/../../b.png", ".."] {
+            let mut label = Label::text("29x90", "x").unwrap();
+            label.objects[0].kind = Kind::Image { file: file.into() };
+            let error = renderer().render(&label).err().expect(file);
+            assert!(error.to_string().contains("nicht in der Bibliothek"), "{file}: {error}");
+        }
     }
 
     #[test]

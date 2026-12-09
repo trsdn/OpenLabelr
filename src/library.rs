@@ -22,6 +22,12 @@ pub fn safe_name(name: &str) -> anyhow::Result<String> {
     Ok(clean)
 }
 
+/// A bare file name: one path component, nothing that leads elsewhere.
+pub fn is_plain_name(file: &str) -> bool {
+    let mut parts = Path::new(file).components();
+    matches!((parts.next(), parts.next()), (Some(std::path::Component::Normal(p)), None) if p == file)
+}
+
 impl Library {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         Library { dir: dir.into() }
