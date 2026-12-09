@@ -3151,7 +3151,6 @@ dependencies = [
  "cosmic-text",
  "dirs",
  "eframe",
- "flate2",
  "image",
  "keyring",
  "rfd",

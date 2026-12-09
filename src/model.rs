@@ -7,11 +7,10 @@ use std::collections::BTreeMap;
 pub const DPI: f32 = 300.0;
 pub const PX_PER_PT: f32 = DPI / 72.0;
 
-/// A roll the QL-700 can take, with sizes from the Brother PPD.
+/// A roll the QL-700 can take, with Brother's page sizes in points.
 pub struct Media {
     pub id: &'static str,
     pub title: &'static str,
-    pub ppd_name: &'static str,
     pub page_width: f32,
     /// Page length of die-cut labels, `None` for continuous tape.
     pub page_length: Option<f32>,
@@ -31,11 +30,11 @@ impl Media {
 }
 
 pub const MEDIA: &[Media] = &[
-    Media { id: "29x90", title: "29 × 90 mm", ppd_name: "DC03", page_width: 82.08, page_length: Some(254.64), margin_side: 4.32, margin_end: 8.4 },
-    Media { id: "62x100", title: "62 × 100 mm", ppd_name: "DC07", page_width: 175.68, page_length: Some(282.96), margin_side: 4.32, margin_end: 8.4 },
-    Media { id: "62x29", title: "62 × 29 mm", ppd_name: "DC06", page_width: 175.68, page_length: Some(81.84), margin_side: 4.32, margin_end: 8.4 },
-    Media { id: "29", title: "29 mm Endlos", ppd_name: "29mm", page_width: 82.08, page_length: None, margin_side: 4.32, margin_end: 8.4 },
-    Media { id: "62", title: "62 mm Endlos", ppd_name: "62mm", page_width: 175.68, page_length: None, margin_side: 4.32, margin_end: 8.4 },
+    Media { id: "29x90", title: "29 × 90 mm", page_width: 82.08, page_length: Some(254.64), margin_side: 4.32, margin_end: 8.4 },
+    Media { id: "62x100", title: "62 × 100 mm", page_width: 175.68, page_length: Some(282.96), margin_side: 4.32, margin_end: 8.4 },
+    Media { id: "62x29", title: "62 × 29 mm", page_width: 175.68, page_length: Some(81.84), margin_side: 4.32, margin_end: 8.4 },
+    Media { id: "29", title: "29 mm Endlos", page_width: 82.08, page_length: None, margin_side: 4.32, margin_end: 8.4 },
+    Media { id: "62", title: "62 mm Endlos", page_width: 175.68, page_length: None, margin_side: 4.32, margin_end: 8.4 },
 ];
 
 pub fn media(id: &str) -> anyhow::Result<&'static Media> {

@@ -10,7 +10,9 @@ Fenster, dazu CLI, MCP-Server und Etikett-Erzeugung per KI.
 cargo test
 ```
 
-Voraussetzung: der Brother-Treiber ist installiert (CUPS-Warteschlange `Brother_QL_700`).
+Voraussetzung: eine CUPS-Warteschlange `Brother_QL_700`. Der Brother-Treiber selbst wird nicht
+benutzt (er ist nur für Intel): OpenLabelr erzeugt die Rasterbefehle und schickt sie mit
+`lp -o raw` an den Drucker. Rosetta ist nicht nötig.
 Die Symbolschriften alter Vorlagen werden aus dem installierten P-touch Editor und aus
 `/Library/Fonts` gelesen.
 
@@ -39,7 +41,7 @@ openlabelr status
 ```
 
 Medien: `29x90`, `62x100`, `62x29`, `29` (Endlos), `62` (Endlos).
-`OPENLABELR_DRY_RUN=datei.pdf` schreibt das Druck-PDF, statt zu drucken.
+`OPENLABELR_DRY_RUN=datei.prn` schreibt die Rasterdaten, statt zu drucken.
 
 ## MCP
 

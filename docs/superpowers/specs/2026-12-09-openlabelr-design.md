@@ -138,6 +138,8 @@ Etiketten verweisen ausschließlich auf Bilder der Bibliothek.
 
 - Getippt wird im Textfeld unter der Vorschau, nicht im Etikett selbst.
 - Keine Rollenerkennung.
+- Druck nicht über den Brother-Treiber (nur Intel, ohne Rosetta nicht lauffähig), sondern mit
+  eigenen Rasterbefehlen über `lp -o raw`.
 
 ## Prüfung
 
