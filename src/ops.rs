@@ -20,6 +20,19 @@ pub struct Source {
 /// A label showing one picture as large as the printable area allows.
 pub fn image_label(library: &Library, path: &Path, media_id: &str) -> anyhow::Result<Label> {
     let file = library.add_image(path)?;
+    picture_label(library, file, media_id)
+}
+
+/// One label per PDF page, in page order; a picture gives exactly one label.
+pub fn file_labels(library: &Library, path: &Path, media_id: &str) -> anyhow::Result<Vec<Label>> {
+    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")) {
+        return Ok(vec![image_label(library, path, media_id)?]);
+    }
+    library.add_pdf_pages(path)?.into_iter().map(|file| picture_label(library, file, media_id)).collect()
+}
+
+/// The label for a picture already in the library, as large as the printable area allows.
+fn picture_label(library: &Library, file: String, media_id: &str) -> anyhow::Result<Label> {
     let (iw, ih) = image::image_dimensions(library.image_dir().join(&file))?;
     let m = media(media_id)?;
     let aspect = iw as f32 / ih.max(1) as f32;
@@ -34,12 +47,52 @@ pub fn image_label(library: &Library, path: &Path, media_id: &str) -> anyhow::Re
     Ok(Label { media: m.id.into(), orientation, length, objects: vec![Object { x: 0.0, y: 0.0, w, h, rotation: 0.0, kind: Kind::Image { file } }] })
 }
 
-/// Build the label and fill its placeholders.
-pub fn resolve(library: &Library, source: &Source) -> anyhow::Result<Label> {
+/// Exactly one of template, text, file or label must be given.
+fn check_sources(source: &Source) -> anyhow::Result<()> {
     let given = [source.template.is_some(), source.text.is_some(), source.file.is_some(), source.label.is_some()];
     anyhow::ensure!(given.iter().filter(|g| **g).count() == 1, "genau eines angeben: Vorlage, Text, Datei oder Etikett");
+    Ok(())
+}
+
+/// Check the placeholder values against the label, then fill and validate it.
+fn finish(mut label: Label, source: &Source) -> anyhow::Result<Label> {
+    for key in source.values.keys() {
+        anyhow::ensure!(label.fields().contains(key), "Die Vorlage hat kein Feld „{key}“ (Felder: {})", label.fields().join(", "));
+    }
+    label = label.filled(&source.values, &today());
+    label.validate()?;
+    Ok(label)
+}
+
+/// Every label a source makes: one per PDF page, or one for anything else.
+/// `page` (1-based) keeps only that page of a PDF.
+pub fn resolve_pages(library: &Library, source: &Source, page: Option<usize>) -> anyhow::Result<Vec<Label>> {
+    check_sources(source)?;
+    match &source.file {
+        Some(file) => {
+            let labels = file_labels(library, Path::new(file), source.media.as_deref().unwrap_or("29x90"))?;
+            select_page(labels, page)?.into_iter().map(|label| finish(label, source)).collect()
+        }
+        None => {
+            anyhow::ensure!(page.is_none(), "--page gilt nur für PDF-Dateien (--file)");
+            Ok(vec![resolve(library, source)?])
+        }
+    }
+}
+
+/// Keeps page `page` (1-based) of the labels, or all of them without a page.
+pub fn select_page(labels: Vec<Label>, page: Option<usize>) -> anyhow::Result<Vec<Label>> {
+    let Some(page) = page else { return Ok(labels) };
+    let total = labels.len();
+    anyhow::ensure!((1..=total).contains(&page), "Seite {page} gibt es nicht (die Datei hat {total} Seite(n))");
+    Ok(labels.into_iter().skip(page - 1).take(1).collect())
+}
+
+/// Build the label and fill its placeholders.
+pub fn resolve(library: &Library, source: &Source) -> anyhow::Result<Label> {
+    check_sources(source)?;
     let media_id = source.media.as_deref().unwrap_or("29x90");
-    let mut label = if let Some(name) = &source.template {
+    let label = if let Some(name) = &source.template {
         let mut label = library.load(name)?;
         if let Some(id) = &source.media {
             label.media = media(id)?.id.into();
@@ -52,12 +105,7 @@ pub fn resolve(library: &Library, source: &Source) -> anyhow::Result<Label> {
     } else {
         source.label.clone().unwrap_or_else(|| unreachable!("checked above"))
     };
-    for key in source.values.keys() {
-        anyhow::ensure!(label.fields().contains(key), "Die Vorlage hat kein Feld „{key}“ (Felder: {})", label.fields().join(", "));
-    }
-    label = label.filled(&source.values, &today());
-    label.validate()?;
-    Ok(label)
+    finish(label, source)
 }
 
 /// Import `.lbx` files; existing templates are not overwritten.
@@ -83,5 +131,32 @@ mod tests {
         assert!(resolve(&lib, &Source::default()).is_err());
         let source = Source { text: Some("a".into()), values: BTreeMap::from([("x".into(), "y".into())]), ..Default::default() };
         assert!(resolve(&lib, &source).is_err());
+    }
+
+    #[test]
+    fn picture_gives_one_label_and_pages_are_picked() {
+        let dir = std::env::temp_dir().join(format!("ol-ops-pages-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let picture = dir.join("bild.png");
+        image::RgbaImage::new(40, 20).save(&picture).unwrap();
+        let lib = Library::new(dir.join("lib"));
+        let labels = file_labels(&lib, &picture, "29x90").unwrap();
+        assert_eq!(labels.len(), 1);
+        assert_eq!(labels[0].media, "29x90");
+
+        let three: Vec<Label> = (1..=3).map(|i| Label::text("29x90", &format!("S{i}")).unwrap()).collect();
+        assert_eq!(select_page(three.clone(), None).unwrap().len(), 3);
+        assert_eq!(select_page(three.clone(), Some(2)).unwrap(), [three[1].clone()]);
+        assert!(select_page(three.clone(), Some(4)).is_err());
+        assert!(select_page(three.clone(), Some(0)).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn page_option_only_applies_to_files() {
+        let lib = Library::new(std::env::temp_dir().join("ol-ops-none"));
+        let source = Source { text: Some("a".into()), ..Default::default() };
+        assert_eq!(resolve_pages(&lib, &source, None).unwrap().len(), 1);
+        assert!(resolve_pages(&lib, &source, Some(1)).is_err());
     }
 }
