@@ -36,7 +36,19 @@ Klick lädt eines in den Editor (als unbenanntes Etikett), „Nochmal“ druckt 
 mit Countdown.
 
 Darunter liegt der Editor: Text ändern, Objekte ziehen, unter „Anpassen“ Schrift, Rahmen,
-Bilder und Symbole. **⌘V** fügt ein Bild aus der Zwischenablage ein, mit der KI lässt sich
+Bilder und Symbole. Unter der Vorschau steht die bedruckbare Größe in mm.
+
+Editor: Ein Klick wählt ein Objekt (Rahmen nur am Rand), ein Klick ins Leere hebt die Auswahl
+auf. Gezogen wird das Objekt, an den vier Eckgriffen ändert man die Größe (die Gegenecke bleibt).
+Dabei rasten Kanten und Mitte an Etikettrand, Etikettmitte und anderen Objekten ein (rosa
+Hilfslinie); **⌘** oder **Alt** gedrückt halten schaltet das ab. X, Y, B, H, Linie und Ecken
+stehen unter „Anpassen“ in mm, dort auch „Waagerecht mittig“ und „Senkrecht mittig“. Hat die
+Vorschau den Fokus (Klick darauf, blauer Rand): **Pfeile** schieben um 0,5 mm (mit **Shift**
+5 mm), **Entf** löscht das Objekt (das letzte bleibt), **⌘D** dupliziert, **Tab** wählt das
+nächste. In Textfeldern gelten diese Tasten nicht. **⌘Z** macht Änderungen am Etikett rückgängig,
+**⇧⌘Z** stellt sie wieder her (bis zu 100 Schritte; ein Ziehen oder eine Tipp-Folge ohne Pause
+ist ein Schritt). In der Eingabezeile oben, der Suche und den Einstellungen gilt das Rückgängig
+des jeweiligen Feldes. **⌘V** fügt ein Bild aus der Zwischenablage ein, mit der KI lässt sich
 das Etikett auch in Worten ändern („größer“, „mit Rahmen“).
 
 Bilder, PDFs und `.lbx`-Dateien lassen sich ins Fenster ziehen, über „Importieren…“ öffnen oder

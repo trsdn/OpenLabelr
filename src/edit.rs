@@ -1,0 +1,421 @@
+//! Editor logic without any window: millimetres, snapping, corner resizing, hit testing
+//! and the undo stack. Everything is in label points (1/72 inch) unless noted.
+
+use crate::model::{Kind, Label, Media, Object, Orientation};
+use eframe::egui::{Pos2, Rect, Vec2, pos2, vec2};
+use std::collections::BTreeMap;
+
+const MM_PER_PT: f32 = 25.4 / 72.0;
+/// Smallest box a resize can make.
+pub const MIN_SIZE: f32 = 4.0;
+
+pub fn to_mm(pt: f32) -> f32 {
+    pt * MM_PER_PT
+}
+
+pub fn to_pt(mm: f32) -> f32 {
+    mm / MM_PER_PT
+}
+
+/// "25,9" – one decimal, German comma.
+pub fn fmt_mm(mm: f64) -> String {
+    format!("{mm:.1}").replace('.', ",")
+}
+
+/// Size of the printable area, e.g. "29 × 90 mm · bedruckbar 25,9 × 83,9 mm".
+/// `long` is the printable length along the tape (the current one on endless tape).
+pub fn size_line(media: &Media, long: f32) -> String {
+    let cross = fmt_mm(to_mm(media.cross()) as f64);
+    let long = fmt_mm(to_mm(long) as f64);
+    match media.page_length {
+        Some(_) => format!("{} · bedruckbar {cross} × {long} mm", media.title),
+        None => format!("{} · bedruckbar {cross} mm breit, aktuell {long} mm lang", media.title),
+    }
+}
+
+/// The box an object covers on the label: 90° and 270° turn it around its centre.
+/// Other angles are not handled by the editor and count as unrotated.
+pub fn visual(o: &Object) -> Rect {
+    let c = pos2(o.x + o.w / 2.0, o.y + o.h / 2.0);
+    let size = if sideways(o) { vec2(o.h, o.w) } else { vec2(o.w, o.h) };
+    Rect::from_center_size(c, size)
+}
+
+/// Put an object so that it covers `r` (the inverse of [`visual`]).
+pub fn set_visual(o: &mut Object, r: Rect) {
+    let (w, h) = if sideways(o) { (r.height(), r.width()) } else { (r.width(), r.height()) };
+    (o.w, o.h) = (w, h);
+    (o.x, o.y) = (r.center().x - w / 2.0, r.center().y - h / 2.0);
+}
+
+fn sideways(o: &Object) -> bool {
+    let r = o.rotation.rem_euclid(360.0);
+    (r - 90.0).abs() < 0.5 || (r - 270.0).abs() < 0.5
+}
+
+/// Rotations the corner handles can follow: the multiples of 90°.
+pub fn turns_squarely(o: &Object) -> bool {
+    let r = o.rotation.rem_euclid(90.0);
+    r < 0.5 || r > 89.5
+}
+
+/// Which object a click at `p` means: the smallest one under it. A frame only counts
+/// near its border, or it would cover everything inside it.
+pub fn pick(objects: &[Object], p: Pos2, slop: f32) -> Option<usize> {
+    let hit = |o: &Object| {
+        let r = visual(o);
+        match o.kind {
+            Kind::Rect { stroke, .. } => r.expand(slop).contains(p) && !r.shrink(stroke + slop).contains(p),
+            _ => r.expand(slop).contains(p),
+        }
+    };
+    let area = |o: &Object| visual(o).area();
+    objects.iter().enumerate().filter(|(_, o)| hit(o)).min_by(|(_, a), (_, b)| area(a).total_cmp(&area(b))).map(|(i, _)| i)
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Corner {
+    NorthWest,
+    NorthEast,
+    SouthWest,
+    SouthEast,
+}
+
+impl Corner {
+    pub const ALL: [Corner; 4] = [Corner::NorthWest, Corner::NorthEast, Corner::SouthWest, Corner::SouthEast];
+
+    pub fn of(self, r: Rect) -> Pos2 {
+        match self {
+            Corner::NorthWest => r.left_top(),
+            Corner::NorthEast => r.right_top(),
+            Corner::SouthWest => r.left_bottom(),
+            Corner::SouthEast => r.right_bottom(),
+        }
+    }
+
+    fn opposite(self) -> Corner {
+        match self {
+            Corner::NorthWest => Corner::SouthEast,
+            Corner::NorthEast => Corner::SouthWest,
+            Corner::SouthWest => Corner::NorthEast,
+            Corner::SouthEast => Corner::NorthWest,
+        }
+    }
+
+    fn west(self) -> bool {
+        matches!(self, Corner::NorthWest | Corner::SouthWest)
+    }
+
+    fn north(self) -> bool {
+        matches!(self, Corner::NorthWest | Corner::NorthEast)
+    }
+}
+
+/// `r` with `corner` moved to `to`; the opposite corner stays, and the box never gets
+/// smaller than [`MIN_SIZE`] (it stops at the fixed corner instead of flipping).
+pub fn drag_corner(r: Rect, corner: Corner, to: Pos2) -> Rect {
+    let fixed = corner.opposite().of(r);
+    let x = if corner.west() { to.x.min(fixed.x - MIN_SIZE) } else { to.x.max(fixed.x + MIN_SIZE) };
+    let y = if corner.north() { to.y.min(fixed.y - MIN_SIZE) } else { to.y.max(fixed.y + MIN_SIZE) };
+    Rect::from_two_pos(fixed, pos2(x, y))
+}
+
+/// A thin line shown while an edge sits on a snap target.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Guide {
+    pub vertical: bool,
+    pub at: f32,
+}
+
+/// Where edges and centres may snap to: x and y positions. The label contributes its
+/// edges and centre, every other object its edges and centre.
+pub struct Targets {
+    pub x: Vec<f32>,
+    pub y: Vec<f32>,
+}
+
+impl Targets {
+    pub fn new(canvas: (f32, f32), others: impl Iterator<Item = Rect>) -> Self {
+        let mut t = Targets { x: vec![0.0, canvas.0 / 2.0, canvas.0], y: vec![0.0, canvas.1 / 2.0, canvas.1] };
+        for r in others {
+            t.x.extend([r.min.x, r.center().x, r.max.x]);
+            t.y.extend([r.min.y, r.center().y, r.max.y]);
+        }
+        t
+    }
+
+    pub fn none() -> Self {
+        Targets { x: Vec::new(), y: Vec::new() }
+    }
+}
+
+/// The smallest shift that puts one of `edges` on a target within `tol`, and the target.
+fn nearest(edges: &[f32], targets: &[f32], tol: f32) -> Option<(f32, f32)> {
+    edges
+        .iter()
+        .flat_map(|e| targets.iter().map(move |t| (t - e, *t)))
+        .filter(|(shift, _)| shift.abs() <= tol)
+        .min_by(|a, b| a.0.abs().total_cmp(&b.0.abs()))
+}
+
+/// Shift a moved box so left, centre or right (and top, centre, bottom) meet a target.
+pub fn snap_move(r: Rect, targets: &Targets, tol: f32) -> (Rect, Vec<Guide>) {
+    let sx = nearest(&[r.min.x, r.center().x, r.max.x], &targets.x, tol);
+    let sy = nearest(&[r.min.y, r.center().y, r.max.y], &targets.y, tol);
+    let guides = sx.iter().map(|(_, at)| Guide { vertical: true, at: *at }).chain(sy.iter().map(|(_, at)| Guide { vertical: false, at: *at })).collect();
+    (r.translate(vec2(sx.map_or(0.0, |s| s.0), sy.map_or(0.0, |s| s.0))), guides)
+}
+
+/// Snap the two edges that meet at the dragged `corner`; the others stay.
+pub fn snap_corner(r: Rect, corner: Corner, targets: &Targets, tol: f32) -> (Rect, Vec<Guide>) {
+    let moving = corner.of(r);
+    let sx = nearest(&[moving.x], &targets.x, tol);
+    let sy = nearest(&[moving.y], &targets.y, tol);
+    let to = pos2(moving.x + sx.map_or(0.0, |s| s.0), moving.y + sy.map_or(0.0, |s| s.0));
+    let guides = sx.iter().map(|(_, at)| Guide { vertical: true, at: *at }).chain(sy.iter().map(|(_, at)| Guide { vertical: false, at: *at })).collect();
+    (drag_corner(r, corner, to), guides)
+}
+
+/// Shift that centres `r` on the label along one axis.
+pub fn center_shift(r: Rect, canvas: (f32, f32), horizontal: bool) -> f32 {
+    if horizontal { canvas.0 / 2.0 - r.center().x } else { canvas.1 / 2.0 - r.center().y }
+}
+
+/// A keyboard action on the canvas.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum KeyAction {
+    /// Move by this many millimetres.
+    Nudge(Vec2),
+    Delete,
+    Duplicate,
+    Next(bool),
+}
+
+/// What kind of change a label edit was, when it is the kind that is repeated quickly.
+#[derive(Clone, PartialEq, Debug)]
+pub enum EditKey {
+    Text(usize),
+    Value(String),
+    Move(usize),
+}
+
+/// Classify a change: typing into one text, typing into one placeholder, or moving one object.
+pub fn classify(before: (&Label, &BTreeMap<String, String>), after: (&Label, &BTreeMap<String, String>)) -> Option<EditKey> {
+    let ((old, old_values), (new, new_values)) = (before, after);
+    if old == new {
+        let mut changed = new_values.iter().filter(|(k, v)| old_values.get(*k) != Some(v)).map(|(k, _)| k);
+        return match (changed.next(), changed.next()) {
+            (Some(k), None) if old_values.len() <= new_values.len() => Some(EditKey::Value(k.clone())),
+            _ => None,
+        };
+    }
+    if old.objects.len() != new.objects.len() || old_values != new_values || (old.media.as_str(), old.orientation, old.length) != (new.media.as_str(), new.orientation, new.length) {
+        return None;
+    }
+    let mut differing = old.objects.iter().zip(&new.objects).enumerate().filter(|(_, (a, b))| a != b);
+    let (i, (a, b)) = differing.next()?;
+    if differing.next().is_some() {
+        return None;
+    }
+    let mut same_text = a.clone();
+    if let (Kind::Text { text: t, .. }, Kind::Text { text: n, .. }) = (&mut same_text.kind, &b.kind) {
+        t.clone_from(n);
+        if same_text == *b {
+            return Some(EditKey::Text(i));
+        }
+    }
+    let mut same_place = a.clone();
+    (same_place.x, same_place.y) = (b.x, b.y);
+    (same_place == *b).then_some(EditKey::Move(i))
+}
+
+/// Past states for undo and redo, oldest dropped beyond `cap`.
+pub struct History<T> {
+    undo: Vec<T>,
+    redo: Vec<T>,
+    cap: usize,
+}
+
+impl<T> History<T> {
+    pub fn new(cap: usize) -> Self {
+        History { undo: Vec::new(), redo: Vec::new(), cap }
+    }
+
+    /// A new edit starts from `before`; whatever could be redone is gone.
+    pub fn push(&mut self, before: T) {
+        self.redo.clear();
+        self.undo.push(before);
+        if self.undo.len() > self.cap {
+            self.undo.remove(0);
+        }
+    }
+
+    /// The state to go back to, given the current one.
+    pub fn undo(&mut self, current: T) -> Option<T> {
+        let previous = self.undo.pop()?;
+        self.redo.push(current);
+        Some(previous)
+    }
+
+    pub fn redo(&mut self, current: T) -> Option<T> {
+        let next = self.redo.pop()?;
+        self.undo.push(current);
+        Some(next)
+    }
+
+    pub fn clear(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.undo.len()
+    }
+}
+
+/// Printable length along the tape of a label shown with this orientation and canvas.
+pub fn long_side(orientation: Orientation, canvas: (f32, f32)) -> f32 {
+    match orientation {
+        Orientation::Landscape => canvas.0,
+        Orientation::Portrait => canvas.1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{media, Align};
+
+    fn obj(x: f32, y: f32, w: f32, h: f32) -> Object {
+        Object { x, y, w, h, rotation: 0.0, kind: Kind::Rect { stroke: 1.0, radius: 0.0 } }
+    }
+
+    fn text(x: f32, w: f32, t: &str) -> Object {
+        Object { x, y: 0.0, w, h: 10.0, rotation: 0.0, kind: Kind::Text { text: t.into(), font: "Helvetica".into(), bold: false, italic: false, size: 12.0, auto_fit: false, align: Align::Left } }
+    }
+
+    fn label(objects: Vec<Object>) -> Label {
+        Label { media: "29x90".into(), orientation: Orientation::Landscape, length: None, objects }
+    }
+
+    #[test]
+    fn millimetres_round_trip_and_format() {
+        assert!((to_mm(72.0) - 25.4).abs() < 1e-4 && (to_pt(25.4) - 72.0).abs() < 1e-3);
+        assert_eq!(fmt_mm(25.94), "25,9");
+        let m = media("29x90").unwrap();
+        assert_eq!(size_line(m, m.long().unwrap()), "29 × 90 mm · bedruckbar 25,9 × 83,9 mm");
+        assert_eq!(size_line(media("29").unwrap(), 100.0), "29 mm Endlos · bedruckbar 25,9 mm breit, aktuell 35,3 mm lang");
+    }
+
+    #[test]
+    fn sideways_objects_cover_a_turned_box_and_set_it_back() {
+        let mut o = obj(10.0, 10.0, 40.0, 20.0);
+        o.rotation = 90.0;
+        let v = visual(&o);
+        assert_eq!((v.width(), v.height(), v.center()), (20.0, 40.0, pos2(30.0, 20.0)));
+        set_visual(&mut o, Rect::from_min_size(pos2(0.0, 0.0), vec2(30.0, 60.0)));
+        assert_eq!((o.w, o.h), (60.0, 30.0));
+        assert_eq!(visual(&o), Rect::from_min_size(pos2(0.0, 0.0), vec2(30.0, 60.0)));
+        assert!(turns_squarely(&o));
+        o.rotation = 45.0;
+        assert!(!turns_squarely(&o));
+    }
+
+    #[test]
+    fn corner_resize_keeps_the_opposite_corner() {
+        let r = Rect::from_min_size(pos2(10.0, 20.0), vec2(40.0, 30.0));
+        for c in Corner::ALL {
+            let grown = drag_corner(r, c, c.of(r) + vec2(if c.west() { -7.0 } else { 7.0 }, if c.north() { -5.0 } else { 5.0 }));
+            assert_eq!(c.opposite().of(grown), c.opposite().of(r), "{c:?}");
+            assert_eq!((grown.width(), grown.height()), (47.0, 35.0));
+        }
+        // Dragging past the fixed corner stops at the minimum instead of flipping.
+        let tiny = drag_corner(r, Corner::SouthEast, pos2(0.0, 0.0));
+        assert_eq!((tiny.min, tiny.size()), (r.min, vec2(MIN_SIZE, MIN_SIZE)));
+        let tiny = drag_corner(r, Corner::NorthWest, pos2(500.0, 500.0));
+        assert_eq!((tiny.max, tiny.size()), (r.max, vec2(MIN_SIZE, MIN_SIZE)));
+    }
+
+    #[test]
+    fn moves_snap_to_the_label_centre_and_to_other_objects() {
+        let others = [Rect::from_min_size(pos2(100.0, 5.0), vec2(30.0, 20.0))];
+        let targets = Targets::new((200.0, 70.0), others.into_iter());
+        // Centre 2 pt left of the label centre.
+        let (r, guides) = snap_move(Rect::from_center_size(pos2(98.0, 50.0), vec2(20.0, 10.0)), &targets, 3.0);
+        assert_eq!(r.center().x, 100.0);
+        assert!(guides.contains(&Guide { vertical: true, at: 100.0 }));
+        // Left edge 2 pt right of another object's right edge (130), top far from anything.
+        let (r, guides) = snap_move(Rect::from_min_size(pos2(132.0, 40.0), vec2(20.0, 10.0)), &targets, 3.0);
+        assert_eq!((r.min.x, r.min.y), (130.0, 40.0));
+        assert_eq!(guides, [Guide { vertical: true, at: 130.0 }]);
+        // Out of reach, or snapping switched off.
+        let far = Rect::from_min_size(pos2(60.0, 45.0), vec2(20.0, 10.0));
+        assert_eq!(snap_move(far, &targets, 3.0), (far, vec![]));
+        let (r, g) = snap_move(far, &Targets::none(), 3.0);
+        assert!(r == far && g.is_empty());
+    }
+
+    #[test]
+    fn corner_snapping_moves_only_the_dragged_edges() {
+        let targets = Targets::new((200.0, 70.0), std::iter::empty());
+        let r = Rect::from_min_size(pos2(10.0, 10.0), vec2(188.0, 58.0));
+        let (snapped, guides) = snap_corner(r, Corner::SouthEast, &targets, 3.0);
+        assert_eq!((snapped.min, snapped.max), (r.min, pos2(200.0, 70.0)));
+        assert_eq!(guides.len(), 2);
+    }
+
+    #[test]
+    fn centring_shifts_by_the_distance_to_the_middle() {
+        let r = Rect::from_min_size(pos2(10.0, 10.0), vec2(20.0, 10.0));
+        assert_eq!(center_shift(r, (200.0, 70.0), true), 80.0);
+        assert_eq!(center_shift(r, (200.0, 70.0), false), 20.0);
+    }
+
+    #[test]
+    fn clicks_pick_the_smallest_object_and_frames_only_at_the_border() {
+        let objects = [obj(0.0, 0.0, 200.0, 70.0), text(20.0, 60.0, "x")];
+        assert_eq!(pick(&objects, pos2(30.0, 5.0), 2.0), Some(1));
+        assert_eq!(pick(&objects, pos2(150.0, 35.0), 2.0), None, "inside the frame is empty label");
+        assert_eq!(pick(&objects, pos2(100.5, 0.5), 2.0), Some(0), "the border");
+    }
+
+    #[test]
+    fn typing_moving_and_other_edits_are_told_apart() {
+        let none = BTreeMap::new();
+        let a = label(vec![text(0.0, 50.0, "A"), obj(0.0, 0.0, 5.0, 5.0)]);
+        let mut b = a.clone();
+        if let Kind::Text { text, .. } = &mut b.objects[0].kind {
+            text.push('b');
+        }
+        assert_eq!(classify((&a, &none), (&b, &none)), Some(EditKey::Text(0)));
+        let mut moved = a.clone();
+        moved.objects[1].x += 3.0;
+        assert_eq!(classify((&a, &none), (&moved, &none)), Some(EditKey::Move(1)));
+        let mut resized = a.clone();
+        resized.objects[1].w += 3.0;
+        assert_eq!(classify((&a, &none), (&resized, &none)), None);
+        let mut both = moved.clone();
+        both.objects[0].x = 1.0;
+        assert_eq!(classify((&a, &none), (&both, &none)), None);
+        let typed = BTreeMap::from([("inhalt".to_string(), "x".to_string())]);
+        assert_eq!(classify((&a, &none), (&a, &typed)), Some(EditKey::Value("inhalt".into())));
+    }
+
+    #[test]
+    fn history_undoes_redoes_and_caps() {
+        let mut h = History::new(3);
+        for i in 0..5 {
+            h.push(i);
+        }
+        assert_eq!(h.len(), 3);
+        assert_eq!(h.undo(5), Some(4));
+        assert_eq!(h.undo(4), Some(3));
+        assert_eq!(h.redo(3), Some(4));
+        h.push(9);
+        assert_eq!(h.redo(0), None, "a new edit ends the redo line");
+        assert_eq!(h.undo(10), Some(9));
+        h.clear();
+        assert_eq!(h.undo(0), None);
+    }
+}

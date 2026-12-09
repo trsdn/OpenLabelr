@@ -1,6 +1,7 @@
 //! One window: type what the label is for, pick a finished suggestion or edit it,
 //! press Enter. Templates left, print settings right.
 
+use crate::edit::{self, Corner, EditKey, Guide, History, KeyAction, Targets};
 use crate::history;
 use crate::library::Library;
 use crate::model::{media, today, Align, Kind, Label, Object, Orientation, MEDIA, PX_PER_PT};
@@ -23,6 +24,15 @@ const PRINT_DELAY: Duration = Duration::from_secs(2);
 /// How long a success message stays.
 const NOTICE_TTL: Duration = Duration::from_secs(4);
 const PRINTER_POLL: Duration = Duration::from_secs(3);
+/// Typing, or nudging with the keys, within this time of the last change stays one undo step.
+const EDIT_PAUSE: Duration = Duration::from_secs(1);
+const UNDO_STEPS: usize = 100;
+const LABEL_TEXT: &str = "label-text";
+const CANVAS_ID: &str = "canvas";
+/// Screen pixels within which an edge snaps, and within which a corner handle is grabbed.
+const SNAP_PX: f32 = 6.0;
+const HANDLE_PX: f32 = 10.0;
+const GUIDE: egui::Color32 = egui::Color32::from_rgb(235, 60, 140);
 const TILE: egui::Vec2 = egui::vec2(200.0, 76.0);
 const BLUE: egui::Color32 = egui::Color32::from_rgb(0, 122, 255);
 const RED: egui::Color32 = egui::Color32::from_rgb(220, 60, 50);
@@ -104,6 +114,31 @@ struct Armed {
 
 type Answer = mpsc::Receiver<anyhow::Result<Vec<Label>>>;
 
+/// Everything an undo step brings back besides the label itself. What the pinned-draft
+/// logic compares (`adopted`, `preferred`) is part of it, so undo cannot fight that logic.
+#[derive(Clone)]
+struct Snap {
+    label: Label,
+    values: BTreeMap<String, String>,
+    name: String,
+    selected: Option<usize>,
+    adopted: Label,
+    preferred: String,
+}
+
+/// A drag on the canvas: the object as it was, where the pointer went down (label points),
+/// the corner being pulled (`None` moves the whole object) and what may be snapped to.
+struct Grab {
+    corner: Option<Corner>,
+    start: egui::Rect,
+    origin: egui::Pos2,
+    targets: Targets,
+}
+
+fn value_id(field: &str) -> egui::Id {
+    egui::Id::new(("value", field))
+}
+
 fn upload(ctx: &egui::Context, name: &str, bitmap: &Bitmap) -> egui::TextureHandle {
     let image = egui::ColorImage::from_gray([bitmap.width as usize, bitmap.height as usize], &bitmap.pixels);
     ctx.load_texture(name, image, egui::TextureOptions::LINEAR)
@@ -129,6 +164,22 @@ fn thumbnail(ui: &mut egui::Ui, texture: &egui::TextureHandle, room: egui::Vec2,
         painter.rect_stroke(rect.expand(3.0), 4.0, egui::Stroke::new(3.0, egui::Color32::from_rgb(0, 122, 255)), egui::StrokeKind::Outside);
     }
     response
+}
+
+/// A length held in points, shown and edited in millimetres with one decimal.
+fn mm_field(ui: &mut egui::Ui, pt: &mut f32, range: std::ops::RangeInclusive<f32>) {
+    let mut mm = edit::to_mm(*pt);
+    let field = egui::DragValue::new(&mut mm)
+        .speed(0.1)
+        .range(edit::to_mm(*range.start())..=edit::to_mm(*range.end()))
+        .clamp_existing_to_range(false)
+        .custom_formatter(|v, _| edit::fmt_mm(v))
+        .custom_parser(|text| text.trim().replace(',', ".").parse().ok())
+        .suffix(" mm");
+    // Written back only after a real edit, so showing a value never changes it.
+    if ui.add(field).changed() {
+        *pt = edit::to_pt(mm);
+    }
 }
 
 struct App {
@@ -164,7 +215,7 @@ struct App {
     name: String,
     label: Label,
     values: BTreeMap<String, String>,
-    selected: usize,
+    selected: Option<usize>,
     copies: u32,
     series: bool,
     notice: Option<Notice>,
@@ -187,7 +238,14 @@ struct App {
     focus_text: bool,
     delete_armed: bool,
     ai_key: String,
-    resizing: bool,
+    grab: Option<Grab>,
+    /// Snap lines to draw while a drag sits on a target.
+    guides: Vec<Guide>,
+    edits: History<Snap>,
+    /// The state at the end of the last frame; a difference to it is a new edit.
+    mark: Snap,
+    gesture_open: bool,
+    last_edit: Option<(EditKey, Instant)>,
 }
 
 fn new_label(media_id: &str) -> Label {
@@ -214,7 +272,7 @@ impl App {
             name: String::new(),
             label: new_label("29x90"),
             values: BTreeMap::new(),
-            selected: 0,
+            selected: Some(0),
             copies: 1,
             series: false,
             notice: None,
@@ -253,7 +311,12 @@ impl App {
             command_down: false,
             symbol_pictures: BTreeMap::new(),
             ai_key: String::new(),
-            resizing: false,
+            grab: None,
+            guides: Vec::new(),
+            edits: History::new(UNDO_STEPS),
+            mark: Snap { label: new_label("29x90"), values: BTreeMap::new(), name: String::new(), selected: Some(0), adopted: new_label("29x90"), preferred: String::new() },
+            gesture_open: false,
+            last_edit: None,
         };
         app.refresh();
         app
@@ -266,6 +329,125 @@ impl App {
         self.thumbnails.clear();
         self.history = history::recent(&self.library);
         self.history_pictures.clear();
+    }
+
+    fn snap(&self) -> Snap {
+        Snap {
+            label: self.label.clone(),
+            values: self.values.clone(),
+            name: self.name.clone(),
+            selected: self.selected,
+            adopted: self.adopted.clone(),
+            preferred: self.preferred.clone(),
+        }
+    }
+
+    /// Accept the current state as the baseline: a change made by the app itself, not an edit.
+    fn quiet(&mut self) {
+        self.mark = self.snap();
+    }
+
+    fn reset_edits(&mut self) {
+        self.edits.clear();
+        self.last_edit = None;
+        self.quiet();
+    }
+
+    /// Once per frame: a label that differs from the last frame is an edit, and the state
+    /// before it an undo step. A drag is one step, and so is typing (or nudging) without a pause.
+    fn track(&mut self, dragging: bool, now: Instant) {
+        if !dragging {
+            self.gesture_open = false;
+        }
+        if self.label != self.mark.label || self.values != self.mark.values {
+            let key = edit::classify((&self.mark.label, &self.mark.values), (&self.label, &self.values));
+            let same_run = || matches!((&key, &self.last_edit), (Some(k), Some((last, at))) if k == last && now.duration_since(*at) < EDIT_PAUSE);
+            let merge = if dragging { std::mem::replace(&mut self.gesture_open, true) } else { same_run() };
+            if !merge {
+                self.edits.push(self.mark.clone());
+            }
+            self.last_edit = key.filter(|_| !dragging).map(|k| (k, now));
+        }
+        self.quiet();
+    }
+
+    fn restore(&mut self, snap: Snap) {
+        self.label = snap.label;
+        self.values = snap.values;
+        self.name = snap.name;
+        self.selected = snap.selected.filter(|i| *i < self.label.objects.len());
+        self.adopted = snap.adopted;
+        self.preferred = snap.preferred;
+        self.delete_armed = false;
+        self.grab = None;
+        self.guides.clear();
+        self.last_edit = None;
+        self.quiet();
+    }
+
+    fn undo(&mut self) {
+        if let Some(previous) = self.edits.undo(self.snap()) {
+            self.restore(previous);
+        }
+    }
+
+    fn redo(&mut self) {
+        if let Some(next) = self.edits.redo(self.snap()) {
+            self.restore(next);
+        }
+    }
+
+    /// ⌘Z belongs to the app unless a text field outside the label (input line, search, name,
+    /// settings) has the focus; that one keeps its own undo.
+    fn owns_undo(&self, ctx: &egui::Context) -> bool {
+        let Some(id) = ctx.memory(|m| m.focused()) else { return true };
+        !ctx.text_edit_focused() || id == egui::Id::new(LABEL_TEXT) || self.label.fields().iter().any(|f| id == value_id(f))
+    }
+
+    /// The object whose text the editor shows: the selected one, else the first text.
+    fn text_target(&self) -> Option<usize> {
+        self.selected.or_else(|| self.label.objects.iter().position(|o| matches!(o.kind, Kind::Text { .. })))
+    }
+
+    fn add_object(&mut self, object: Object) {
+        self.label.objects.push(object);
+        self.selected = Some(self.label.objects.len() - 1);
+    }
+
+    /// Remove the selected object; the last one stays.
+    fn remove_selected(&mut self) {
+        if let (Some(i), true) = (self.selected, self.label.objects.len() > 1) {
+            self.label.objects.remove(i);
+            self.selected = Some(i.saturating_sub(1));
+        }
+    }
+
+    fn duplicate_selected(&mut self) {
+        if let Some(copy) = self.selected.and_then(|i| self.label.objects.get(i)).cloned() {
+            let offset = edit::to_pt(2.0);
+            self.add_object(Object { x: copy.x + offset, y: copy.y + offset, ..copy });
+        }
+    }
+
+    fn apply_key(&mut self, action: KeyAction) {
+        let Some(i) = self.selected.filter(|i| *i < self.label.objects.len()) else {
+            if let KeyAction::Next(_) = action {
+                self.selected = Some(0);
+            }
+            return;
+        };
+        match action {
+            KeyAction::Nudge(mm) => {
+                let o = &mut self.label.objects[i];
+                (o.x, o.y) = (o.x + edit::to_pt(mm.x), o.y + edit::to_pt(mm.y));
+            }
+            KeyAction::Delete => self.remove_selected(),
+            KeyAction::Duplicate => self.duplicate_selected(),
+            KeyAction::Next(forward) => {
+                let n = self.label.objects.len();
+                self.selected = Some(if forward { (i + 1) % n } else { (i + n - 1) % n });
+            }
+        }
     }
 
     /// Take a label into preview and editor without moving the keyboard focus.
@@ -336,6 +518,7 @@ impl App {
         if !self.pinned() {
             self.follow();
         }
+        self.quiet();
     }
 
     fn notify(&mut self, text: impl Into<String>, error: bool) {
@@ -538,8 +721,7 @@ impl App {
         } else {
             let (cw, ch) = self.renderer.canvas_pt(&self.label).unwrap_or((200.0, 70.0));
             let side = (ch.min(cw) - 8.0).max(8.0);
-            self.label.objects.push(Object { x: 4.0, y: 4.0, w: side, h: side, rotation: 0.0, kind: Kind::Image { file } });
-            self.selected = self.label.objects.len() - 1;
+            self.add_object(Object { x: 4.0, y: 4.0, w: side, h: side, rotation: 0.0, kind: Kind::Image { file } });
         }
         self.ok("Bild eingefügt");
     }
@@ -572,16 +754,21 @@ impl App {
     }
 
     fn show(&mut self, label: Label, name: String) {
+        let paged = !self.pages.is_empty();
         self.label = label;
         self.name = name;
         self.values.clear();
-        self.selected = self.label.objects.iter().position(|o| matches!(o.kind, Kind::Text { .. })).unwrap_or(0);
+        self.selected = Some(self.label.objects.iter().position(|o| matches!(o.kind, Kind::Text { .. })).unwrap_or(0));
         self.series = false;
         self.pages.clear();
         self.only_page = false;
         self.adopted = self.label.clone();
         self.focus_text = true;
         self.delete_armed = false;
+        // Undo cannot bring the pages back, so it starts over.
+        if paged {
+            self.reset_edits();
+        }
     }
 
     fn report<T>(&mut self, result: anyhow::Result<T>) -> Option<T> {
@@ -624,6 +811,7 @@ impl App {
                 self.adopted = self.label.clone();
             }
             self.name = name;
+            self.quiet();
         }
     }
 
@@ -651,12 +839,15 @@ impl App {
                     self.label.filled(&values, &date)
                 })
                 .collect()
-        } else if let Some(Kind::Text { text, .. }) = self.label.objects.get(self.selected).map(|o| &o.kind) {
+        } else if let Some((i, text)) = self.text_target().and_then(|i| match &self.label.objects.get(i)?.kind {
+            Kind::Text { text, .. } => Some((i, text)),
+            _ => None,
+        }) {
             text.lines()
                 .filter(|l| !l.trim().is_empty())
                 .map(|line| {
                     let mut label = self.label.clone();
-                    if let Kind::Text { text, .. } = &mut label.objects[self.selected].kind {
+                    if let Kind::Text { text, .. } = &mut label.objects[i].kind {
                         *text = line.into();
                     }
                     label.filled(&self.values, &date)
@@ -848,6 +1039,7 @@ impl App {
         self.focus_text = false;
         self.pages = labels;
         self.page = 0;
+        self.reset_edits();
     }
 
     fn goto_page(&mut self, page: usize) {
@@ -855,7 +1047,8 @@ impl App {
         self.page = page;
         self.label = self.pages[page].clone();
         self.adopted = self.label.clone();
-        self.selected = 0;
+        self.selected = Some(0);
+        self.reset_edits();
     }
 
     /// Give the other pages the medium and orientation chosen for this one.
@@ -1048,26 +1241,34 @@ impl App {
                 self.paste();
             }
             if let Some(object) = add {
-                self.label.objects.push(object);
-                self.selected = self.label.objects.len() - 1;
+                self.add_object(object);
                 self.focus_text = true;
             }
         });
 
         let mut remove = false;
         let count = self.label.objects.len();
-        if let Some(o) = self.label.objects.get_mut(self.selected) {
+        let canvas = self.renderer.canvas_pt(&self.label).unwrap_or((200.0, 70.0));
+        if let Some(o) = self.selected.and_then(|i| self.label.objects.get_mut(i)) {
             egui::Grid::new("geometry").num_columns(4).show(ui, |ui| {
                 ui.label("X");
-                ui.add(egui::DragValue::new(&mut o.x).speed(0.5));
+                mm_field(ui, &mut o.x, f32::NEG_INFINITY..=f32::INFINITY);
                 ui.label("Y");
-                ui.add(egui::DragValue::new(&mut o.y).speed(0.5));
+                mm_field(ui, &mut o.y, f32::NEG_INFINITY..=f32::INFINITY);
                 ui.end_row();
                 ui.label("B");
-                ui.add(egui::DragValue::new(&mut o.w).range(2.0..=2800.0));
+                mm_field(ui, &mut o.w, 2.0..=2800.0);
                 ui.label("H");
-                ui.add(egui::DragValue::new(&mut o.h).range(2.0..=2800.0));
+                mm_field(ui, &mut o.h, 2.0..=2800.0);
                 ui.end_row();
+            });
+            ui.horizontal(|ui| {
+                for (text, horizontal) in [("Waagerecht mittig", true), ("Senkrecht mittig", false)] {
+                    if ui.button(text).clicked() {
+                        let shift = edit::center_shift(edit::visual(o), canvas, horizontal);
+                        if horizontal { o.x += shift } else { o.y += shift }
+                    }
+                }
             });
             ui.add(egui::Slider::new(&mut o.rotation, 0.0..=270.0).step_by(90.0).text("Drehung"));
             match &mut o.kind {
@@ -1092,16 +1293,21 @@ impl App {
                     });
                 }
                 Kind::Rect { stroke, radius } => {
-                    ui.add(egui::Slider::new(stroke, 0.5..=8.0).text("Linie"));
-                    ui.add(egui::Slider::new(radius, 0.0..=20.0).text("Ecken"));
+                    egui::Grid::new("frame").num_columns(2).show(ui, |ui| {
+                        ui.label("Linie");
+                        mm_field(ui, stroke, 0.5..=8.0);
+                        ui.end_row();
+                        ui.label("Ecken");
+                        mm_field(ui, radius, 0.0..=20.0);
+                        ui.end_row();
+                    });
                 }
                 Kind::Image { .. } | Kind::Symbol { .. } => {}
             }
             remove = count > 1 && ui.button("Objekt entfernen").clicked();
         }
         if remove {
-            self.label.objects.remove(self.selected);
-            self.selected = 0;
+            self.remove_selected();
         }
 
         ui.collapsing("Symbol einfügen", |ui| self.symbol_picker(ui));
@@ -1140,8 +1346,7 @@ impl App {
             let (cw, ch) = self.renderer.canvas_pt(&self.label).unwrap_or((200.0, 70.0));
             let side = (ch.min(cw) - 8.0).max(8.0);
             let kind = Kind::Symbol { font: symbols::FONT.into(), code };
-            self.label.objects.push(Object { x: 4.0, y: 4.0, w: side, h: side, rotation: 0.0, kind });
-            self.selected = self.label.objects.len() - 1;
+            self.add_object(Object { x: 4.0, y: 4.0, w: side, h: side, rotation: 0.0, kind });
         }
     }
 
@@ -1321,9 +1526,18 @@ impl App {
         }
     }
 
-    /// ⌘S save, ⌘N new, ⌘P print, ⌘F search templates, ⌘1 and ⌘2 switch the side tab.
+    /// ⌘S save, ⌘N new, ⌘P print, ⌘F search templates, ⌘1 and ⌘2 switch the side tab,
+    /// ⌘Z and ⇧⌘Z undo and redo.
     fn shortcuts(&mut self, ui: &egui::Ui) {
         let shortcut = |key| ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, key));
+        if self.owns_undo(ui.ctx()) {
+            // Redo first: ⌘Z also matches while Shift is held.
+            if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)) {
+                self.redo();
+            } else if shortcut(Key::Z) {
+                self.undo();
+            }
+        }
         let (save, new, print, find, templates, history) =
             (shortcut(Key::S), shortcut(Key::N), shortcut(Key::P), shortcut(Key::F), shortcut(Key::Num1), shortcut(Key::Num2));
         if save {
@@ -1369,6 +1583,8 @@ impl App {
             }
             if field.changed() {
                 self.input_changed();
+                // The label following the typed text is not an edit of its own.
+                self.quiet();
             }
             if field.lost_focus() && enter && !self.input.trim().is_empty() {
                 self.request_print(ui.ctx());
@@ -1463,6 +1679,65 @@ impl App {
         });
     }
 
+    /// The corner handle of the selected object under `p` (label points), if it has handles.
+    fn handle_at(&self, p: egui::Pos2, unit: f32) -> Option<Corner> {
+        let o = self.selected.and_then(|i| self.label.objects.get(i)).filter(|o| edit::turns_squarely(o))?;
+        Corner::ALL.into_iter().find(|c| c.of(edit::visual(o)).distance(p) * unit < HANDLE_PX)
+    }
+
+    /// Start dragging at `origin` (label points): a corner of the selected object, else the
+    /// object under the pointer, which becomes the selection.
+    fn grab_at(&mut self, origin: egui::Pos2, unit: f32, canvas: (f32, f32)) {
+        self.grab = None;
+        let corner = self.handle_at(origin, unit);
+        if corner.is_none() {
+            self.selected = edit::pick(&self.label.objects, origin, SNAP_PX / unit);
+        }
+        if let Some((i, o)) = self.selected.and_then(|i| Some((i, self.label.objects.get(i)?))) {
+            let others = self.label.objects.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, o)| edit::visual(o));
+            self.grab = Some(Grab { corner, start: edit::visual(o), origin, targets: Targets::new(canvas, others) });
+        }
+    }
+
+    /// Move or resize the grabbed object to where the pointer is now, snapping unless ⌘ or Alt is held.
+    fn drag_to(&mut self, pointer: egui::Pos2, unit: f32, snapping: bool) {
+        let (Some(grab), Some(i)) = (&self.grab, self.selected) else { return };
+        let Some(o) = self.label.objects.get_mut(i) else { return };
+        let delta = pointer - grab.origin;
+        let none = Targets::none();
+        let (targets, tol) = if snapping { (&grab.targets, SNAP_PX / unit) } else { (&none, 0.0) };
+        let (rect, guides) = match grab.corner {
+            Some(c) => edit::snap_corner(edit::drag_corner(grab.start, c, c.of(grab.start) + delta), c, targets, tol),
+            None => edit::snap_move(grab.start.translate(delta), targets, tol),
+        };
+        edit::set_visual(o, rect);
+        self.guides = guides;
+    }
+
+    /// The keys the canvas answers to while it has the focus.
+    fn canvas_keys(&mut self, ui: &egui::Ui) {
+        let action = ui.input_mut(|i| {
+            let mut step = |key, shift, mm: egui::Vec2| i.consume_key(if shift { Modifiers::SHIFT } else { Modifiers::NONE }, key).then_some(KeyAction::Nudge(mm));
+            for (key, dir) in [(Key::ArrowLeft, egui::vec2(-1.0, 0.0)), (Key::ArrowRight, egui::vec2(1.0, 0.0)), (Key::ArrowUp, egui::vec2(0.0, -1.0)), (Key::ArrowDown, egui::vec2(0.0, 1.0))] {
+                if let Some(a) = step(key, true, dir * 5.0).or_else(|| step(key, false, dir * 0.5)) {
+                    return Some(a);
+                }
+            }
+            if i.consume_key(Modifiers::COMMAND, Key::D) {
+                Some(KeyAction::Duplicate)
+            } else if i.consume_key(Modifiers::NONE, Key::Delete) || i.consume_key(Modifiers::NONE, Key::Backspace) {
+                Some(KeyAction::Delete)
+            } else if i.consume_key(Modifiers::SHIFT, Key::Tab) {
+                Some(KeyAction::Next(false))
+            } else {
+                i.consume_key(Modifiers::NONE, Key::Tab).then_some(KeyAction::Next(true))
+            }
+        });
+        if let Some(action) = action {
+            self.apply_key(action);
+        }
+    }
+
     fn canvas(&mut self, ui: &mut egui::Ui) {
         // Placeholders are shown filled once a value is typed.
         let shown = self.label.filled(&self.values, &today());
@@ -1479,47 +1754,87 @@ impl App {
         let Some(texture) = &self.preview else { return };
         let size = texture.size_vec2();
         let pager = if self.pages.len() > 1 { 56.0 } else { 0.0 };
-        let room = egui::vec2(ui.available_width() - 24.0, (ui.available_height() - 190.0 - pager).max(90.0));
+        let room = egui::vec2(ui.available_width() - 24.0, (ui.available_height() - 210.0 - pager).max(90.0));
         let scale = (room.x / size.x).min(room.y / size.y).min(1.0);
-        let (area, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), size.y * scale + 24.0), egui::Sense::click_and_drag());
+        let (area, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), size.y * scale + 24.0), egui::Sense::hover());
+        let id = egui::Id::new(CANVAS_ID);
+        let response = ui.interact(area, id, egui::Sense::click_and_drag());
         let rect = egui::Rect::from_center_size(area.center(), size * scale);
+        let focused = response.has_focus();
         let painter = ui.painter();
         painter.rect_filled(rect.expand(6.0), 8.0, egui::Color32::WHITE);
         painter.rect_stroke(rect.expand(6.0), 8.0, ui.visuals().widgets.noninteractive.bg_stroke, egui::StrokeKind::Outside);
         painter.image(texture.id(), rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+        if focused {
+            painter.rect_stroke(rect.expand(6.0), 8.0, egui::Stroke::new(1.5, BLUE.gamma_multiply(0.5)), egui::StrokeKind::Outside);
+        }
 
         // Screen points per label point.
         let unit = scale * PX_PER_PT;
-        let boxed = |o: &Object| egui::Rect::from_min_size(rect.min + egui::vec2(o.x, o.y) * unit, egui::vec2(o.w, o.h) * unit);
-        if let Some(pos) = response.interact_pointer_pos() {
-            if response.drag_started() || response.clicked() {
-                let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(pos);
-                let on_handle = self.label.objects.get(self.selected).is_some_and(|o| boxed(o).max.distance(origin) < 12.0);
-                self.resizing = on_handle;
-                if !on_handle {
-                    if let Some(i) = self.label.objects.iter().rposition(|o| boxed(o).contains(origin)) {
-                        self.selected = i;
-                    }
+        let to_label = |p: egui::Pos2| ((p - rect.min) / unit).to_pos2();
+        let to_screen = |p: egui::Pos2| rect.min + p.to_vec2() * unit;
+        if response.drag_started() || response.clicked() {
+            if let Some(origin) = ui.input(|i| i.pointer.press_origin()).or(response.interact_pointer_pos()).map(to_label) {
+                let canvas = self.renderer.canvas_pt(&self.label).unwrap_or((200.0, 70.0));
+                if !response.clicked() {
+                    self.grab_at(origin, unit, canvas);
+                } else if self.handle_at(origin, unit).is_none() {
+                    self.selected = edit::pick(&self.label.objects, origin, SNAP_PX / unit);
                 }
             }
-            if response.dragged() {
-                let delta = response.drag_delta() / unit;
-                if let Some(o) = self.label.objects.get_mut(self.selected) {
-                    if self.resizing {
-                        o.w = (o.w + delta.x).max(4.0);
-                        o.h = (o.h + delta.y).max(4.0);
-                    } else {
-                        o.x += delta.x;
-                        o.y += delta.y;
-                    }
-                }
+            response.request_focus();
+        }
+        if response.dragged() {
+            if let Some(pos) = response.interact_pointer_pos() {
+                let snapping = ui.input(|i| !i.modifiers.command && !i.modifiers.alt);
+                self.drag_to(to_label(pos), unit, snapping);
+            }
+        } else {
+            self.grab = None;
+            self.guides.clear();
+        }
+        if focused {
+            // Arrows and Tab belong to the canvas here, not to moving the focus.
+            ui.memory_mut(|m| m.set_focus_lock_filter(id, egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: false }));
+            if !ui.ctx().text_edit_focused() {
+                self.canvas_keys(ui);
             }
         }
-        if self.label.objects.len() > 1 {
-            if let Some(o) = self.label.objects.get(self.selected) {
-                let r = boxed(o);
-                painter.rect_stroke(r, 0.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(0, 122, 255)), egui::StrokeKind::Outside);
-                painter.circle_filled(r.max, 5.0, egui::Color32::from_rgb(0, 122, 255));
+
+        let painter = ui.painter();
+        let selected = self.selected.and_then(|i| self.label.objects.get(i));
+        if let Some(o) = selected {
+            let r = egui::Rect::from_min_max(to_screen(edit::visual(o).min), to_screen(edit::visual(o).max));
+            painter.rect_stroke(r, 0.0, egui::Stroke::new(1.0, BLUE), egui::StrokeKind::Outside);
+            if edit::turns_squarely(o) {
+                for c in Corner::ALL {
+                    let at = c.of(r);
+                    painter.rect_filled(egui::Rect::from_center_size(at, egui::vec2(9.0, 9.0)), 2.0, egui::Color32::WHITE);
+                    painter.rect_stroke(egui::Rect::from_center_size(at, egui::vec2(9.0, 9.0)), 2.0, egui::Stroke::new(1.5, BLUE), egui::StrokeKind::Inside);
+                }
+            }
+            let hovered = response.hover_pos().and_then(|p| self.handle_at(to_label(p), unit));
+            let corner = self.grab.as_ref().and_then(|g| g.corner).or(hovered);
+            if let Some(c) = corner {
+                ui.ctx().set_cursor_icon(match c {
+                    Corner::NorthWest | Corner::SouthEast => egui::CursorIcon::ResizeNwSe,
+                    Corner::NorthEast | Corner::SouthWest => egui::CursorIcon::ResizeNeSw,
+                });
+            }
+        }
+        let line = egui::Stroke::new(1.5, GUIDE);
+        for g in &self.guides {
+            let (a, b) = if g.vertical {
+                (egui::pos2(to_screen(egui::pos2(g.at, 0.0)).x, rect.top()), egui::pos2(to_screen(egui::pos2(g.at, 0.0)).x, rect.bottom()))
+            } else {
+                (egui::pos2(rect.left(), to_screen(egui::pos2(0.0, g.at)).y), egui::pos2(rect.right(), to_screen(egui::pos2(0.0, g.at)).y))
+            };
+            painter.line_segment([a, b], line);
+        }
+        if let Ok(canvas) = self.renderer.canvas_pt(&self.label) {
+            if let Ok(m) = media(&self.label.media) {
+                let long = edit::long_side(self.label.orientation, canvas);
+                ui.vertical_centered(|ui| ui.label(egui::RichText::new(edit::size_line(m, long)).small().weak()));
             }
         }
         self.pager(ui);
@@ -1584,20 +1899,21 @@ impl App {
             ui.label(field);
             let value = self.values.entry(field.clone()).or_default();
             let rows = if self.series && i == 0 { 5 } else { 1 };
-            let r = ui.add(egui::TextEdit::multiline(value).desired_rows(rows).desired_width(f32::INFINITY).return_key(newline));
+            let r = ui.add(egui::TextEdit::multiline(value).id(value_id(field)).desired_rows(rows).desired_width(f32::INFINITY).return_key(newline));
             if self.focus_text && i == 0 {
                 r.request_focus();
                 self.focus_text = false;
             }
             print |= enter && r.has_focus();
         }
-        if let Some(Kind::Text { text, .. }) = self.label.objects.get_mut(self.selected).map(|o| &mut o.kind) {
+        let target = self.text_target();
+        if let Some(Kind::Text { text, .. }) = target.and_then(|i| self.label.objects.get_mut(i)).map(|o| &mut o.kind) {
             ui.horizontal(|ui| {
                 let title = if fields.is_empty() { "Text auf dem Etikett (Shift+Enter: neue Zeile)" } else { "Vorlagentext" };
                 ui.label(title).on_hover_text("{datum} wird beim Drucken zum heutigen Datum.\nÄnderungen hier gelten als Entwurf: die Eingabe oben überschreibt sie nicht mehr.");
                 ui.small("{datum} = heutiges Datum");
             });
-            let id = egui::Id::new("label-text");
+            let id = egui::Id::new(LABEL_TEXT);
             let r = ui.add(egui::TextEdit::multiline(text).id(id).desired_rows(2).desired_width(f32::INFINITY).return_key(newline));
             if self.focus_text {
                 r.request_focus();
@@ -1657,6 +1973,8 @@ impl eframe::App for App {
             self.change_row(ui);
             self.editor(ui);
         });
+        let dragging = ui.input(|i| i.pointer.any_down() || i.pointer.any_released());
+        self.track(dragging, Instant::now());
     }
 }
 
@@ -2055,5 +2373,245 @@ mod tests {
         app.save();
         assert_eq!(app.templates, ["Kiste", "Kiste 2"]);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+    /// Two texts, the second (small, at the right) selected.
+    fn two_objects(app: &mut App) {
+        let kind = new_label("29x90").objects.remove(0).kind;
+        app.add_object(Object { x: 150.0, y: 30.0, w: 20.0, h: 20.0, rotation: 0.0, kind });
+        app.label.objects[0].w = 100.0;
+        app.label.objects[0].h = 20.0;
+        app.quiet();
+    }
+
+    fn typed(app: &mut App, text: &str) {
+        if let Kind::Text { text: t, .. } = &mut app.label.objects[0].kind {
+            *t = text.into();
+        }
+    }
+
+    #[test]
+    fn a_drag_is_one_undo_step() {
+        let mut app = app("undo-drag");
+        two_objects(&mut app);
+        let (before, t) = (app.label.clone(), Instant::now());
+        app.grab_at(egui::pos2(160.0, 40.0), 1.0, (237.0, 73.0));
+        for dx in [1.0, 5.0, 12.0] {
+            app.drag_to(egui::pos2(160.0 + dx, 40.0), 1.0, false);
+            app.track(true, t);
+        }
+        app.track(false, t);
+        let moved = app.label.clone();
+        assert_eq!(moved.objects[1].x, 162.0);
+        app.undo();
+        assert_eq!(app.label, before);
+        app.undo();
+        assert_eq!(app.label, before, "nothing older to go back to");
+        app.redo();
+        assert_eq!(app.label, moved);
+    }
+
+    #[test]
+    fn typing_is_one_step_per_pause() {
+        let mut app = app("undo-typing");
+        let t = Instant::now();
+        let original = text_of(&app.label).to_string();
+        for (n, ms) in [0u64, 200, 400, 600].into_iter().enumerate() {
+            typed(&mut app, &"x".repeat(n + 1));
+            app.track(false, t + Duration::from_millis(ms));
+        }
+        // A pause longer than a second starts a new step.
+        typed(&mut app, "xxxxx neu");
+        app.track(false, t + Duration::from_millis(2500));
+        app.undo();
+        assert_eq!(text_of(&app.label), "xxxx");
+        app.undo();
+        assert_eq!(text_of(&app.label), original);
+        app.redo();
+        app.redo();
+        assert_eq!(text_of(&app.label), "xxxxx neu");
+    }
+
+    #[test]
+    fn undoing_an_adopted_tile_restores_the_label_and_the_draft_state() {
+        let mut app = app("undo-adopt");
+        app.input = "Apfelmus".into();
+        app.input_changed();
+        app.quiet();
+        let (before, preferred) = (app.label.clone(), app.preferred.clone());
+        app.choose(1);
+        app.track(false, Instant::now());
+        assert_ne!(app.label, before);
+        // A hand edit pins the draft; undoing it unpins again.
+        typed(&mut app, "Eigen");
+        app.track(false, Instant::now() + Duration::from_secs(5));
+        assert!(app.pinned());
+        app.undo();
+        assert!(!app.pinned() && app.label == app.tiles[1].label);
+        app.undo();
+        assert_eq!((&app.label, &app.preferred, app.pinned()), (&before, &preferred, false));
+        app.redo();
+        app.redo();
+        assert_eq!(text_of(&app.label), "Eigen");
+        assert!(app.pinned());
+    }
+
+    #[test]
+    fn undo_stops_a_running_countdown_and_the_stack_is_capped() {
+        let mut app = app("undo-cap");
+        let (ctx, t) = (egui::Context::default(), Instant::now());
+        for n in 0..UNDO_STEPS + 20 {
+            app.label.objects[0].x = n as f32;
+            app.track(false, t + Duration::from_secs(2 * n as u64));
+        }
+        assert_eq!(app.edits.len(), UNDO_STEPS);
+        app.request_print(&ctx);
+        app.undo();
+        app.tick_print(&ctx);
+        assert!(app.armed.is_none() && app.printing.is_none(), "a changed label is not printed");
+    }
+
+    #[test]
+    fn command_z_and_shift_command_z_undo_and_redo_in_the_label_text() {
+        let mut app = app("undo-keys");
+        let ctx = egui::Context::default();
+        let none = Modifiers::NONE;
+        let run = |app: &mut App, modifiers, events| {
+            frame(&ctx, modifiers, events, |ui| {
+                app.shortcuts(ui);
+                app.editor(ui);
+                app.track(false, Instant::now());
+            })
+        };
+        app.focus_text = true;
+        run(&mut app, none, vec![]);
+        let original = text_of(&app.label).to_string();
+        run(&mut app, none, vec![egui::Event::Text("Neu".into())]);
+        assert_eq!(text_of(&app.label), "Neu");
+        let command = Modifiers::COMMAND;
+        run(&mut app, command, vec![press(Key::Z, true, command)]);
+        assert_eq!(text_of(&app.label), original, "the field shows the restored text");
+        let both = Modifiers::COMMAND | Modifiers::SHIFT;
+        run(&mut app, both, vec![press(Key::Z, true, both)]);
+        assert_eq!(text_of(&app.label), "Neu");
+    }
+
+    #[test]
+    fn the_input_line_keeps_its_own_undo() {
+        let mut app = app("undo-input");
+        let ctx = egui::Context::default();
+        compose(&ctx, &mut app, vec![]);
+        assert!(ctx.text_edit_focused() && !app.owns_undo(&ctx));
+    }
+
+    #[test]
+    fn corners_resize_from_that_corner_and_edges_snap() {
+        let mut app = app("corners");
+        two_objects(&mut app);
+        let frame_of = |app: &App| edit::visual(&app.label.objects[1]);
+        let canvas = (237.84, 73.44);
+        app.grab_at(egui::pos2(170.0, 50.0), 1.0, canvas);
+        app.drag_to(egui::pos2(180.0, 58.0), 1.0, false);
+        assert_eq!(frame_of(&app), egui::Rect::from_min_max(egui::pos2(150.0, 30.0), egui::pos2(180.0, 58.0)));
+        app.grab_at(egui::pos2(150.0, 30.0), 1.0, canvas);
+        app.drag_to(egui::pos2(140.0, 25.0), 1.0, false);
+        assert_eq!(frame_of(&app), egui::Rect::from_min_max(egui::pos2(140.0, 25.0), egui::pos2(180.0, 58.0)));
+
+        // The centre of the object meets the centre of the label.
+        let o = &mut app.label.objects[1];
+        (o.x, o.y, o.w, o.h) = (150.0, 30.0, 20.0, 20.0);
+        app.grab_at(egui::pos2(160.0, 40.0), 1.0, canvas);
+        app.drag_to(egui::pos2(160.0 - 39.0, 40.0), 1.0, true);
+        assert!((frame_of(&app).center().x - canvas.0 / 2.0).abs() < 1e-3);
+        assert!(app.guides.contains(&Guide { vertical: true, at: canvas.0 / 2.0 }));
+        // ⌘ or Alt turns it off.
+        app.drag_to(egui::pos2(160.0 - 39.0, 40.0), 1.0, false);
+        assert!((frame_of(&app).center().x - 121.0).abs() < 1e-3 && app.guides.is_empty());
+        // The left edge meets the right edge of the text (100).
+        app.drag_to(egui::pos2(160.0 - 48.0, 40.0), 1.0, true);
+        assert_eq!(frame_of(&app).min.x, 100.0);
+    }
+
+    #[test]
+    fn sideways_objects_resize_in_their_turned_box() {
+        let mut app = app("sideways");
+        two_objects(&mut app);
+        app.label.objects[1].rotation = 90.0;
+        (app.label.objects[1].x, app.label.objects[1].w) = (140.0, 40.0);
+        // Visual box: 20 wide, 40 high, centred on (160, 40).
+        app.grab_at(egui::pos2(170.0, 60.0), 1.0, (237.84, 73.44));
+        app.drag_to(egui::pos2(180.0, 70.0), 1.0, false);
+        let o = &app.label.objects[1];
+        assert_eq!(edit::visual(o), egui::Rect::from_min_max(egui::pos2(150.0, 20.0), egui::pos2(180.0, 70.0)));
+        assert_eq!((o.w, o.h), (50.0, 30.0));
+    }
+
+    #[test]
+    fn nudge_delete_duplicate_and_tab_act_on_the_selection() {
+        let mut app = app("keys-actions");
+        two_objects(&mut app);
+        app.apply_key(KeyAction::Nudge(egui::vec2(5.0, -0.5)));
+        let o = &app.label.objects[1];
+        assert!((o.x - (150.0 + edit::to_pt(5.0))).abs() < 1e-4 && (o.y - (30.0 - edit::to_pt(0.5))).abs() < 1e-4);
+        app.apply_key(KeyAction::Duplicate);
+        assert_eq!((app.label.objects.len(), app.selected), (3, Some(2)));
+        assert!(app.label.objects[2].x > app.label.objects[1].x);
+        app.apply_key(KeyAction::Next(true));
+        assert_eq!(app.selected, Some(0));
+        app.apply_key(KeyAction::Next(false));
+        assert_eq!(app.selected, Some(2));
+        app.apply_key(KeyAction::Delete);
+        app.selected = Some(0);
+        app.apply_key(KeyAction::Delete);
+        assert_eq!(app.label.objects.len(), 1);
+        app.apply_key(KeyAction::Delete);
+        assert_eq!(app.label.objects.len(), 1, "the last object stays");
+    }
+
+    #[test]
+    fn canvas_keys_work_with_the_focus_on_the_canvas_but_not_in_a_text_field() {
+        let mut app = app("keys-focus");
+        two_objects(&mut app);
+        let ctx = egui::Context::default();
+        let none = Modifiers::NONE;
+        let key = |app: &mut App, modifiers, events| {
+            frame(&ctx, modifiers, events, |ui| {
+                app.canvas(ui);
+                app.editor(ui);
+            })
+        };
+        app.focus_text = true;
+        key(&mut app, none, vec![]);
+        key(&mut app, none, vec![]);
+        assert!(ctx.text_edit_focused());
+        let before = app.label.clone();
+        for event in [press(Key::ArrowRight, true, none), press(Key::Delete, true, none), press(Key::D, true, Modifiers::COMMAND)] {
+            key(&mut app, event_modifiers(&event), vec![event]);
+        }
+        assert_eq!((&app.label, app.selected), (&before, Some(1)), "a text field keeps the keys");
+
+        ctx.memory_mut(|m| m.request_focus(egui::Id::new(CANVAS_ID)));
+        key(&mut app, none, vec![]);
+        key(&mut app, none, vec![]);
+        assert!(!ctx.text_edit_focused());
+        let x = app.label.objects[1].x;
+        key(&mut app, none, vec![press(Key::ArrowRight, true, none)]);
+        assert!((app.label.objects[1].x - (x + edit::to_pt(0.5))).abs() < 1e-4);
+        let shift = Modifiers::SHIFT;
+        key(&mut app, shift, vec![press(Key::ArrowRight, true, shift)]);
+        assert!((app.label.objects[1].x - (x + edit::to_pt(5.5))).abs() < 1e-4);
+        let command = Modifiers::COMMAND;
+        key(&mut app, command, vec![press(Key::D, true, command)]);
+        assert_eq!((app.label.objects.len(), app.selected), (3, Some(2)));
+        key(&mut app, none, vec![press(Key::Tab, true, none)]);
+        assert_eq!(app.selected, Some(0));
+        key(&mut app, none, vec![press(Key::Delete, true, none)]);
+        assert_eq!(app.label.objects.len(), 2);
+    }
+
+    fn event_modifiers(event: &egui::Event) -> Modifiers {
+        match event {
+            egui::Event::Key { modifiers, .. } => *modifiers,
+            _ => Modifiers::NONE,
+        }
     }
 }
