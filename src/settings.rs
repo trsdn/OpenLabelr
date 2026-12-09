@@ -13,6 +13,8 @@ pub struct Settings {
     pub printer: Option<String>,
     /// Ask the AI only on a button press instead of while typing.
     pub ai_manual: bool,
+    /// Switch off the on-device suggestions.
+    pub apple_off: bool,
 }
 
 fn path() -> PathBuf {

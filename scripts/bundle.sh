@@ -7,6 +7,13 @@ app=dist/OpenLabelr.app/Contents
 rm -rf dist/OpenLabelr.app
 mkdir -p "$app/MacOS"
 cp target/release/openlabelr "$app/MacOS/openlabelr"
+# Apple Intelligence helper; left out if this toolchain cannot build it.
+if swiftc -O -parse-as-library apple/openlabelr-apple.swift -o "$app/MacOS/openlabelr-apple"; then
+  helper="$app/MacOS/openlabelr-apple"
+else
+  echo "warning: ohne Apple-Intelligence-Helfer gebaut" >&2
+  helper=
+fi
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 cat > "$app/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -24,8 +31,10 @@ EOF
 # Developer ID if the keychain has one (or SIGN_IDENTITY), else ad hoc.
 identity=${SIGN_IDENTITY:-$(security find-identity -v -p codesigning | sed -n 's/.*"\(Developer ID Application: .*\)"/\1/p' | head -1)}
 if [ -n "$identity" ]; then
+  [ -z "$helper" ] || codesign --force --options runtime --timestamp --sign "$identity" "$helper"
   codesign --force --options runtime --timestamp --sign "$identity" dist/OpenLabelr.app
 else
+  [ -z "$helper" ] || codesign --force --sign - "$helper"
   codesign --force --sign - dist/OpenLabelr.app
 fi
 codesign --verify --strict dist/OpenLabelr.app

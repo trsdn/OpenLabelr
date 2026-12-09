@@ -69,6 +69,9 @@ pub enum Cmd {
         media: String,
         #[arg(long)]
         save: Option<String>,
+        /// Apple Intelligence auf diesem Mac statt des Endpunkts
+        #[arg(long)]
+        apple: bool,
     },
     /// .lbx-Dateien übernehmen
     Import { files: Vec<PathBuf> },
@@ -133,8 +136,16 @@ pub fn run(cli: Cli, command: Cmd) -> anyhow::Result<()> {
             let name = library.save(&name, &label)?;
             out(format!("gespeichert: {name}"), json!({ "template": name }));
         }
-        Cmd::Generate { description, media, save } => {
-            let label = crate::ai::generate(&Settings::load(), &description, &media)?;
+        Cmd::Generate { description, media, save, apple } => {
+            let settings = Settings::load();
+            // Without an endpoint the on-device model is the only AI there is.
+            let label = if apple || settings.ai_base_url.is_empty() {
+                let p = crate::apple::parts(&description)?;
+                let first = crate::suggest::from_parts(&p.title, &p.detail, crate::apple::symbol_code(&p.symbol), &media).into_iter().next();
+                first.context("kein Vorschlag")?.label
+            } else {
+                crate::ai::generate(&settings, &description, &media)?
+            };
             if let Some(name) = &save {
                 library.save(name, &label)?;
             }

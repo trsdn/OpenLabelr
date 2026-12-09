@@ -1,4 +1,5 @@
 mod ai;
+mod apple;
 mod cli;
 mod gui;
 mod lbx;

@@ -9,19 +9,35 @@ use std::time::Duration;
 
 fn system_prompt(media_id: &str) -> anyhow::Result<String> {
     let m = media(media_id)?;
-    let long = m.long().map(|l| format!("{l:.1}")).unwrap_or_else(|| "frei (Endlosrolle, Textfeld z. B. 200)".into());
     let ids: Vec<_> = MEDIA.iter().map(|m| m.id).collect();
+    let wide = m.long().unwrap_or(200.0);
+    let cross = m.cross();
     Ok(format!(
-        r#"Du gestaltest Etiketten für einen Schwarzweiß-Thermodrucker. Antworte NUR mit einem JSON-Objekt:
+        r#"Du gestaltest Etiketten für einen Schwarzweiß-Thermodrucker (300 dpi). Antworte NUR mit JSON, ohne Erklärung.
+
+Format eines Etiketts:
 {{"media":"{media_id}","orientation":"landscape","objects":[
- {{"type":"text","x":0,"y":0,"w":200,"h":40,"text":"…","font":"Helvetica","bold":true,"italic":false,"size":24,"auto_fit":true,"align":"center"}},
- {{"type":"rect","x":0,"y":0,"w":200,"h":70,"stroke":1.5,"radius":4}}
+ {{"type":"text","x":6,"y":4,"w":{tw:.0},"h":{th:.0},"text":"Titel","font":"Helvetica","bold":true,"italic":false,"auto_fit":true,"align":"center"}},
+ {{"type":"text","x":6,"y":{sy:.0},"w":{tw:.0},"h":{sh:.0},"text":"Zusatz","bold":false,"auto_fit":true,"align":"center"}}
 ]}}
-Maße in Punkt (1/72 Zoll). Bedruckbare Fläche im Querformat: Breite {long}, Höhe {cross:.1}.
-Alles muss innerhalb dieser Fläche liegen. Mit auto_fit füllt der Text seinen Kasten; \n trennt Zeilen.
-Platzhalter {{datum}} steht für das heutige Datum. Erlaubte media: {ids}. Keine Bilder.
-Nimm media {media_id}, außer die Beschreibung verlangt ein anderes."#,
-        cross = m.cross(),
+Weiteres Objekt: {{"type":"rect","x":1,"y":1,"w":…,"h":…,"stroke":2,"radius":5}}
+Maße in Punkt (1/72 Zoll), Ursprung oben links. Bedruckbare Fläche quer: Breite {long}, Höhe {cross:.1}.
+Mit auto_fit füllt der Text seinen Kasten; ein größerer Kasten bedeutet größere Schrift. \n trennt Zeilen.
+Erlaubte media: {ids}. Nimm {media_id}, außer die Beschreibung verlangt ein anderes.
+
+Regeln:
+- Nur Angaben aus der Beschreibung. Nichts erfinden (keine Mengen, Daten, Haltbarkeiten, Warnungen), nichts Wichtiges weglassen.
+- Wörter wie „Etikett“, „Schild“ oder „Warnschild“ beschreiben die Art und werden nicht gedruckt.
+- „heute“ wird zu {{datum}}. Sonst kein Datum.
+- Zusammengesetzte Wörter nicht trennen. Deutsche Rechtschreibung.
+- Der Titel ist deutlich am größten; höchstens drei Textgrößen; Kästen mindestens 14 hoch.
+- Kästen und Symbole überlappen einander nicht und halten 4 Punkt Abstand; in einem Rahmen mindestens 8 Punkt vom Rand.
+- Rahmen und Linien mindestens 1,5 stark. Keine Linien durch Text. Keine Bilder, kein Grau."#,
+        long = m.long().map(|l| format!("{l:.1}")).unwrap_or_else(|| "frei (Endlosrolle, 150 bis 400 passend zur Textmenge)".into()),
+        tw = wide - 12.0,
+        th = cross * 0.58,
+        sy = cross * 0.66,
+        sh = cross * 0.28,
         ids = ids.join(", "),
     ))
 }
@@ -62,7 +78,7 @@ pub fn parse_variants(reply: &str) -> anyhow::Result<Vec<Label>> {
 pub fn variants(settings: &Settings, description: &str, media_id: &str) -> anyhow::Result<Vec<Label>> {
     ensure_configured(settings)?;
     let system = format!(
-        "{}\n{}\nLiefere DREI deutlich verschiedene Entwürfe als {{\"labels\":[…,…,…]}}.",
+        "{}\n{}\nLiefere DREI Entwürfe als {{\"labels\":[…,…,…]}}, in dieser Reihenfolge: 1) schlicht, nur Typografie, 2) mit passendem Symbol links und Text rechts, 3) mit Rahmen. Alle drei enthalten dieselben Angaben. Alle in Helvetica.",
         system_prompt(media_id)?,
         symbol_list()
     );
@@ -75,7 +91,7 @@ pub fn refine(settings: &Settings, label: &Label, instruction: &str) -> anyhow::
     ensure_configured(settings)?;
     let (pictures, rest): (Vec<_>, Vec<_>) = label.objects.iter().cloned().partition(|o| matches!(o.kind, Kind::Image { .. }));
     let without = Label { objects: rest, ..label.clone() };
-    let system = format!("{}\n{}\nÄndere das gegebene Etikett wie gewünscht, sonst nichts.", system_prompt(&label.media)?, symbol_list());
+    let system = format!("{}\n{}\nDu änderst das gegebene Etikett. Setze den Wunsch sichtbar um und lass alles andere unverändert. „Größer“ heißt: den Kasten des Titels vergrößern und Nachbarn passend verschieben. Antworte mit genau einem Etikett.", system_prompt(&label.media)?, symbol_list());
     let user = format!("Etikett: {}\nÄnderung: {instruction}", serde_json::to_string(&without)?);
     let messages = [json!({"role": "system", "content": system}), json!({"role": "user", "content": user})];
     let mut result = parse_reply(&chat(settings, &messages)?)?;
@@ -156,9 +172,20 @@ mod tests {
     fn live_variants_and_refine() {
         let var = |name| std::env::var(name).expect(name);
         let settings = Settings { ai_base_url: var("OPENLABELR_LIVE_URL"), ai_model: var("OPENLABELR_LIVE_MODEL"), ..Default::default() };
-        let all = variants(&settings, "Erdbeermarmelade, heute eingekocht", "29x90").unwrap();
-        let changed = refine(&settings, &all[0], "mit Rahmen und Erdbeer-Symbol").unwrap();
-        println!("{}", serde_json::to_string(&(all, changed)).unwrap());
+        let mut out = Vec::new();
+        for (input, media_id) in [
+            ("Erdbeermarmelade, heute eingekocht", "29x90"),
+            ("Warnschild Sicherungskasten: vor dem Öffnen Hauptschalter aus", "29x90"),
+            ("Max Mustermann, Hauptstr. 5, 12345 Musterstadt", "29x90"),
+            ("Kiste Weihnachtsdeko Dachboden Nummer 3", "62x100"),
+        ] {
+            let all = variants(&settings, input, media_id).unwrap();
+            out.extend(all);
+        }
+        let bigger = refine(&settings, &out[0], "Titel größer, Zusatz weg").unwrap();
+        out.push(out[0].clone());
+        out.push(bigger);
+        println!("{}", serde_json::to_string(&out).unwrap());
     }
 
     #[test]

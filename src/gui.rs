@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 /// Pause after the last keystroke before the AI is asked.
 const AI_DELAY: Duration = Duration::from_millis(900);
+const APPLE_DELAY: Duration = Duration::from_millis(400);
 const INPUT_ID: &str = "what";
 
 pub fn run(start: Option<String>) -> anyhow::Result<()> {
@@ -81,6 +82,8 @@ struct App {
     typed_at: Instant,
     /// Input the AI was last asked about, and its pending answer.
     ai_asked: String,
+    apple_asked: String,
+    apple_job: Option<(String, mpsc::Receiver<anyhow::Result<crate::apple::Parts>>)>,
     ai_job: Option<(String, Answer)>,
     change: String,
     change_job: Option<Answer>,
@@ -149,6 +152,8 @@ impl App {
             tile: 0,
             typed_at: Instant::now(),
             ai_asked: String::new(),
+            apple_asked: String::new(),
+            apple_job: None,
             ai_job: None,
             change: String::new(),
             change_job: None,
@@ -185,6 +190,7 @@ impl App {
 
     fn input_changed(&mut self) {
         self.typed_at = Instant::now();
+        self.apple_asked.clear();
         let found = suggest::suggest(&self.input, &self.label.media, &self.stored);
         self.tiles = found.into_iter().map(|s| Tile { source: s.source, label: s.label, picture: None }).collect();
         // Keep the chosen kind of layout while the text grows.
@@ -215,6 +221,48 @@ impl App {
             ctx.request_repaint();
         });
         self.change_job = Some(rx);
+    }
+
+    /// On-device suggestions: private and quick, so they come first.
+    fn poll_apple(&mut self, ctx: &egui::Context) {
+        if let Some((asked, job)) = &self.apple_job {
+            match job.try_recv() {
+                Ok(result) => {
+                    let current = *asked == self.input;
+                    self.apple_job = None;
+                    // A refusal or error just means no extra tiles.
+                    if let (true, Ok(p)) = (current, result) {
+                        for s in suggest::from_parts(&p.title, &p.detail, crate::apple::symbol_code(&p.symbol), &self.label.media) {
+                            if self.tiles.iter().all(|t| t.label != s.label) {
+                                self.tiles.push(Tile { source: format!("Apple: {}", s.source), label: s.label, picture: None });
+                            }
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.apple_job = None,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        let wanted = !self.settings.apple_off
+            && crate::apple::installed()
+            && self.apple_job.is_none()
+            && self.input.trim().chars().count() >= 4
+            && self.input != self.apple_asked;
+        if !wanted {
+            return;
+        }
+        if let Some(wait) = APPLE_DELAY.checked_sub(self.typed_at.elapsed()) {
+            ctx.request_repaint_after(wait);
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let (text, ctx) = (self.input.clone(), ctx.clone());
+        self.apple_asked = text.clone();
+        self.apple_job = Some((text.clone(), rx));
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::apple::parts(&text));
+            ctx.request_repaint();
+        });
     }
 
     /// Collect finished AI answers and start the next request when typing paused.
@@ -680,6 +728,14 @@ impl App {
 
         ui.separator();
         ui.collapsing("KI-Einstellungen", |ui| {
+            if crate::apple::installed() {
+                let mut on = !self.settings.apple_off;
+                if ui.checkbox(&mut on, "Apple Intelligence (auf diesem Mac)").changed() {
+                    self.settings.apple_off = !on;
+                    let result = self.settings.save();
+                    self.report(result);
+                }
+            }
             ui.label("Basis-URL (OpenAI-kompatibel)");
             ui.add(egui::TextEdit::singleline(&mut self.settings.ai_base_url).hint_text("http://localhost:11434/v1"));
             ui.label("Modell");
@@ -899,6 +955,7 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.poll_apple(ui.ctx());
         self.poll_ai(ui.ctx());
         // egui reports no paste event for pictures, but it does report the key release.
         let command = ui.input(|i| i.modifiers.command);

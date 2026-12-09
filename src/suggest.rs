@@ -12,12 +12,23 @@ pub struct Suggestion {
 pub fn split(input: &str) -> (String, String) {
     let input = input.trim();
     let (title, detail) = input.split_once('\n').or_else(|| input.split_once(", ")).unwrap_or((input, ""));
-    let detail = detail
-        .split(' ')
-        .map(|w| if w.eq_ignore_ascii_case("heute") { "{datum}" } else { w })
-        .collect::<Vec<_>>()
-        .join(" ");
-    (title.trim().into(), detail.trim().into())
+    (title.trim().into(), dated(detail))
+}
+
+fn dated(text: &str) -> String {
+    let words: Vec<_> = text.split(' ').map(|w| if w.eq_ignore_ascii_case("heute") { "{datum}" } else { w }).collect();
+    words.join(" ").trim().into()
+}
+
+/// Layouts for fields a model has already sorted out; `symbol` goes first.
+pub fn from_parts(title: &str, detail: &str, symbol: Option<u32>, media_id: &str) -> Vec<Suggestion> {
+    let (title, detail) = (title.trim(), dated(detail));
+    let codes = symbol.map(|c| vec![c]).unwrap_or_else(|| symbols::find(&format!("{title} {detail}")));
+    let mut all = layouts(media_id, title, &detail, &codes).unwrap_or_default();
+    all.retain(|s| s.source != "Groß");
+    all.sort_by_key(|s| s.source != "Mit Symbol");
+    all.truncate(2);
+    all
 }
 
 fn text(x: f32, y: f32, w: f32, h: f32, content: &str, bold: bool, align: Align) -> Object {
@@ -31,7 +42,7 @@ fn text(x: f32, y: f32, w: f32, h: f32, content: &str, bold: bool, align: Align)
     }
 }
 
-fn layouts(media_id: &str, title: &str, detail: &str) -> anyhow::Result<Vec<Suggestion>> {
+fn layouts(media_id: &str, title: &str, detail: &str, codes: &[u32]) -> anyhow::Result<Vec<Suggestion>> {
     let m = media(media_id)?;
     let h = m.cross();
     // Endless tape gets a length that suits the amount of text.
@@ -56,7 +67,7 @@ fn layouts(media_id: &str, title: &str, detail: &str) -> anyhow::Result<Vec<Sugg
             text(pad, h * 0.68, w - 2.0 * pad, h * 0.27, below, false, Align::Center),
         ],
     ));
-    for code in symbols::find(&format!("{title} {detail}")).into_iter().take(2) {
+    for &code in codes.iter().take(2) {
         let icon = (h - 8.0).min(w * 0.3);
         let left = icon + 3.0 * pad;
         let mut objects = vec![Object {
@@ -141,7 +152,7 @@ pub fn suggest(input: &str, media_id: &str, templates: &[(String, Label)]) -> Ve
         return Vec::new();
     }
     let mut out = from_templates(input, templates);
-    out.extend(layouts(media_id, &title, &detail).unwrap_or_default());
+    out.extend(layouts(media_id, &title, &detail, &symbols::find(&format!("{title} {detail}"))).unwrap_or_default());
     out
 }
 

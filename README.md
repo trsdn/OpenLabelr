@@ -28,6 +28,11 @@ Darunter liegt der Editor: Text ändern, Objekte ziehen, unter „Anpassen“ Sc
 Bilder und Symbole. **⌘V** fügt ein Bild aus der Zwischenablage ein, mit der KI lässt sich
 das Etikett auch in Worten ändern („größer“, „mit Rahmen“).
 
+Zwei KI-Quellen ergänzen die Vorschläge: **Apple Intelligence** auf dem Mac (ohne Netz, etwa
+1 s; sortiert Titel, Zusatz und Symbol, die Gestaltung macht die App) und optional ein
+OpenAI-kompatibler Endpunkt (eigene Entwürfe, „Ändern lassen“). In der CLI:
+`openlabelr generate "…" --apple`.
+
 Vorlage links anklicken, tippen (der Text ist markiert), **Enter** druckt,
 **Shift+Enter** macht eine neue Zeile. `{datum}` wird zum heutigen
 Datum, `{inhalt}` und andere Namen werden zu Eingabefeldern. Bilder, PDFs und
