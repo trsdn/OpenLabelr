@@ -98,7 +98,8 @@ openlabelr print <vorlage> [--set inhalt=Apfelmus] [--copies 6]
 openlabelr print --text "Apfelmus" --media 29x90
 openlabelr print --file marke.png --media 29x90
 openlabelr render <vorlage> --out vorschau.png
-openlabelr new <name> --json etikett.json
+openlabelr new <name> --json-file etikett.json
+openlabelr config …
 openlabelr generate "<Beschreibung>" [--save name]
 openlabelr import <datei.lbx …>
 openlabelr status
@@ -129,6 +130,11 @@ darüber nur mit ausdrücklichem `confirm: true`.
   abfragen? Wenn nein, bleibt das Medium eine Auswahl in der App.
 - **Endlosrolle mit variabler Länge:** `Custom.BxH` im Brother-Treiber prüfen.
 - Testdrucke verbrauchen Etiketten; vorher ankündigen.
+
+## Abweichungen der ersten Version
+
+- Getippt wird im Textfeld unter der Vorschau, nicht im Etikett selbst.
+- Keine Rollenerkennung.
 
 ## Prüfung
 

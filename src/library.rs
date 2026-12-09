@@ -1,0 +1,177 @@
+//! Templates are plain JSON files in one folder; pictures live in `images/`.
+
+use crate::model::{Kind, Label};
+use anyhow::Context;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::{Path, PathBuf};
+
+#[derive(Clone)]
+pub struct Library {
+    pub dir: PathBuf,
+}
+
+/// Template names become file names, so path characters are replaced.
+pub fn safe_name(name: &str) -> anyhow::Result<String> {
+    let clean: String = name
+        .trim()
+        .chars()
+        .map(|c| if c.is_control() || "/\\:".contains(c) { '-' } else { c })
+        .collect();
+    let clean = clean.trim_start_matches('.').trim().to_string();
+    anyhow::ensure!(!clean.is_empty(), "Name fehlt");
+    Ok(clean)
+}
+
+impl Library {
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Library { dir: dir.into() }
+    }
+
+    /// `OPENLABELR_LIBRARY`, else the configured folder, else `~/Documents/OpenLabelr`.
+    pub fn open_default() -> Self {
+        let dir = std::env::var_os("OPENLABELR_LIBRARY")
+            .map(PathBuf::from)
+            .or_else(|| crate::settings::Settings::load().library.map(PathBuf::from))
+            .unwrap_or_else(|| dirs::document_dir().unwrap_or_default().join("OpenLabelr"));
+        Library::new(dir)
+    }
+
+    pub fn image_dir(&self) -> PathBuf {
+        self.dir.join("images")
+    }
+
+    fn path(&self, name: &str) -> anyhow::Result<PathBuf> {
+        Ok(self.dir.join(format!("{}.json", safe_name(name)?)))
+    }
+
+    pub fn list(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(&self.dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "json"))
+            .filter_map(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
+            .collect();
+        names.sort_by_key(|n| n.to_lowercase());
+        names
+    }
+
+    pub fn exists(&self, name: &str) -> bool {
+        self.path(name).is_ok_and(|p| p.exists())
+    }
+
+    pub fn load(&self, name: &str) -> anyhow::Result<Label> {
+        let path = self.path(name)?;
+        let json = std::fs::read_to_string(&path).with_context(|| format!("Vorlage „{name}“ nicht gefunden"))?;
+        serde_json::from_str(&json).with_context(|| format!("Vorlage „{name}“ ist beschädigt"))
+    }
+
+    pub fn save(&self, name: &str, label: &Label) -> anyhow::Result<String> {
+        label.validate()?;
+        let mut label = label.clone();
+        // Pictures from elsewhere are copied in, so templates stay self-contained.
+        for o in &mut label.objects {
+            if let Kind::Image { file } = &mut o.kind {
+                if Path::new(file.as_str()).is_absolute() {
+                    *file = self.add_image(Path::new(file.as_str()))?;
+                }
+            }
+        }
+        std::fs::create_dir_all(&self.dir)?;
+        std::fs::write(self.path(name)?, serde_json::to_string_pretty(&label)?)?;
+        safe_name(name)
+    }
+
+    pub fn delete(&self, name: &str) -> anyhow::Result<()> {
+        std::fs::remove_file(self.path(name)?).with_context(|| format!("Vorlage „{name}“ nicht gelöscht"))
+    }
+
+    /// Store picture bytes under a content hash and return the file name.
+    pub fn add_image_bytes(&self, bytes: &[u8], extension: &str) -> anyhow::Result<String> {
+        let mut hasher = DefaultHasher::new();
+        bytes.hash(&mut hasher);
+        let name = format!("{:016x}.{}", hasher.finish(), extension.to_lowercase());
+        std::fs::create_dir_all(self.image_dir())?;
+        let path = self.image_dir().join(&name);
+        if !path.exists() {
+            std::fs::write(path, bytes)?;
+        }
+        Ok(name)
+    }
+
+    /// Import a picture or the first page of a PDF.
+    pub fn add_image(&self, source: &Path) -> anyhow::Result<String> {
+        let ext = source.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        if ext == "pdf" {
+            return self.add_image_bytes(&rasterize_pdf(source)?, "png");
+        }
+        let bytes = std::fs::read(source).with_context(|| format!("{} nicht lesbar", source.display()))?;
+        image::load_from_memory(&bytes).with_context(|| format!("{} ist kein unterstütztes Bild", source.display()))?;
+        self.add_image_bytes(&bytes, if ext.is_empty() { "png" } else { &ext })
+    }
+}
+
+/// Rasterise page 1 with Quick Look and cut off the white border.
+fn rasterize_pdf(source: &Path) -> anyhow::Result<Vec<u8>> {
+    let tmp = std::env::temp_dir().join(format!("openlabelr-pdf-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp)?;
+    let status = std::process::Command::new("/usr/bin/qlmanage")
+        .args(["-t", "-s", "3000", "-o"])
+        .arg(&tmp)
+        .arg(source)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    let result = (|| {
+        anyhow::ensure!(status?.success(), "PDF konnte nicht gerendert werden");
+        let file = source.file_name().context("PDF ohne Dateiname")?.to_string_lossy().into_owned();
+        let img = image::open(tmp.join(format!("{file}.png"))).context("PDF konnte nicht gerendert werden")?;
+        let cropped = crop_white(&img);
+        let mut out = std::io::Cursor::new(Vec::new());
+        cropped.write_to(&mut out, image::ImageFormat::Png)?;
+        Ok(out.into_inner())
+    })();
+    let _ = std::fs::remove_dir_all(&tmp);
+    result
+}
+
+fn crop_white(img: &image::DynamicImage) -> image::DynamicImage {
+    let rgba = img.to_rgba8();
+    let (mut l, mut t, mut r, mut b) = (rgba.width(), rgba.height(), 0, 0);
+    for (x, y, p) in rgba.enumerate_pixels() {
+        if p[3] > 20 && (p[0] < 245 || p[1] < 245 || p[2] < 245) {
+            (l, t, r, b) = (l.min(x), t.min(y), r.max(x), b.max(y));
+        }
+    }
+    if r < l || b < t {
+        return img.clone();
+    }
+    let pad = 8;
+    let (x, y) = (l.saturating_sub(pad), t.saturating_sub(pad));
+    img.crop_imm(x, y, (r + pad).min(rgba.width() - 1) - x + 1, (b + pad).min(rgba.height() - 1) - y + 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_cannot_leave_the_folder() {
+        assert_eq!(safe_name("../../etc/x").unwrap(), "-..-etc-x");
+        assert!(safe_name("  ..  ").is_err());
+    }
+
+    #[test]
+    fn save_load_list_delete() {
+        let dir = std::env::temp_dir().join(format!("ol-lib-{}", std::process::id()));
+        let lib = Library::new(&dir);
+        let label = Label::text("29x90", "Gläser").unwrap();
+        lib.save("Gläser", &label).unwrap();
+        assert_eq!(lib.list(), ["Gläser"]);
+        assert_eq!(lib.load("Gläser").unwrap(), label);
+        lib.delete("Gläser").unwrap();
+        assert!(lib.list().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

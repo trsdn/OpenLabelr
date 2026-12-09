@@ -1,0 +1,423 @@
+//! One renderer for preview, PNG export and print. The result is 1 bit
+//! (black or white), exactly what the thermal head will do.
+
+use crate::model::{media, Align, Kind, Label, Object, Orientation, PX_PER_PT};
+use cosmic_text::{Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, Style, SwashCache, Weight, Wrap};
+use std::path::{Path, PathBuf};
+use tiny_skia::{Paint, PathBuilder, Pixmap, PixmapPaint, PremultipliedColorU8, Stroke, Transform};
+
+const BROTHER_FONTS: &str =
+    "/Applications/P-touch Editor.app/Contents/Frameworks/BRLBXWrapperMac.framework/Versions/A/Resources/fonts.bundle";
+/// Auto-sized text on endless tape stops here, or a short word gets very long.
+const MAX_TAPE_FONT: f32 = 64.0;
+const LINE_HEIGHT: f32 = 1.18;
+
+/// Black/white bitmap, row by row, 0 = black, 255 = white.
+pub struct Bitmap {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+impl Bitmap {
+    pub fn png(&self) -> anyhow::Result<Vec<u8>> {
+        let img = image::GrayImage::from_raw(self.width, self.height, self.pixels.clone())
+            .ok_or_else(|| anyhow::anyhow!("Bitmap hat falsche Größe"))?;
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Png)?;
+        Ok(out.into_inner())
+    }
+}
+
+pub struct Renderer {
+    fonts: FontSystem,
+    cache: SwashCache,
+    image_dir: PathBuf,
+}
+
+struct TextSpec<'a> {
+    text: &'a str,
+    font: &'a str,
+    bold: bool,
+    italic: bool,
+}
+
+impl Renderer {
+    pub fn new(image_dir: impl Into<PathBuf>) -> Self {
+        let mut fonts = FontSystem::new();
+        // Brother installs its symbol fonts as .dfont, which fontdb cannot read.
+        for sfnt in dfont_fonts() {
+            fonts.db_mut().load_font_data(sfnt);
+        }
+        // Clip art of old templates uses fonts shipped inside P-touch Editor.
+        for font in ["PtcDingbats2.otf", "PtcDingbats3.otf"] {
+            let _ = fonts.db_mut().load_font_file(Path::new(BROTHER_FONTS).join(font));
+        }
+        Renderer { fonts, cache: SwashCache::new(), image_dir: image_dir.into() }
+    }
+
+    /// Family name for a family or PostScript name, as old templates use both.
+    pub fn family(&self, name: &str) -> Option<String> {
+        let by_family = self.fonts.db().faces().find(|f| f.families.iter().any(|(n, _)| n == name));
+        let face = by_family.or_else(|| self.fonts.db().faces().find(|f| f.post_script_name == name))?;
+        Some(if face.families.iter().any(|(n, _)| n == name) { name.to_string() } else { face.families.first()?.0.clone() })
+    }
+
+    /// Installed font family names, sorted.
+    pub fn families(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .fonts
+            .db()
+            .faces()
+            .filter_map(|f| f.families.first().map(|(n, _)| n.clone()))
+            .filter(|n| !n.starts_with('.'))
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    pub fn has_font(&self, name: &str) -> bool {
+        self.family(name).is_some()
+    }
+
+    fn layout(&mut self, spec: &TextSpec, size: f32) -> Buffer {
+        let family = self.family(spec.font).unwrap_or_else(|| "Helvetica".into());
+        let attrs = Attrs::new()
+            .family(Family::Name(&family))
+            .weight(if spec.bold { Weight::BOLD } else { Weight::NORMAL })
+            .style(if spec.italic { Style::Italic } else { Style::Normal });
+        let mut buffer = Buffer::new(&mut self.fonts, Metrics::new(size, size * LINE_HEIGHT));
+        buffer.set_wrap(Wrap::None);
+        buffer.set_size(None, None);
+        buffer.set_text(spec.text, &attrs, Shaping::Advanced, None);
+        buffer.shape_until_scroll(&mut self.fonts, false);
+        buffer
+    }
+
+    /// Width and height of the unwrapped text at `size`, in the same unit as `size`.
+    fn measure(&mut self, spec: &TextSpec, size: f32) -> (f32, f32) {
+        let buffer = self.layout(spec, size);
+        buffer
+            .layout_runs()
+            .fold((0.0f32, 0.0f32), |(w, h), run| (w.max(run.line_w), h.max(run.line_top + run.line_height)))
+    }
+
+    /// Largest size at which the text fits into `w` × `h` pixels.
+    fn fit(&mut self, spec: &TextSpec, w: f32, h: f32) -> f32 {
+        // Text scales almost linearly, so one measurement gets close.
+        let (tw, th) = self.measure(spec, 100.0);
+        if tw <= 0.0 || th <= 0.0 {
+            return 100.0;
+        }
+        let mut size = 100.0 * (w / tw).min(h / th);
+        for _ in 0..20 {
+            let (tw, th) = self.measure(spec, size);
+            if tw <= w + 0.5 && th <= h + 0.5 {
+                break;
+            }
+            size *= 0.97;
+        }
+        size.max(4.0)
+    }
+
+    /// Printable canvas in points: (width, height) as the label is read.
+    pub fn canvas_pt(&mut self, label: &Label) -> anyhow::Result<(f32, f32)> {
+        let m = media(&label.media)?;
+        let cross = m.cross();
+        let long = match (m.long(), label.length) {
+            (Some(fixed), _) => fixed,
+            (None, Some(len)) => len,
+            (None, None) => self.auto_length(label, cross),
+        };
+        Ok(match label.orientation {
+            Orientation::Landscape => (long, cross),
+            Orientation::Portrait => (cross, long),
+        })
+    }
+
+    /// Length of continuous tape needed for the content.
+    fn auto_length(&mut self, label: &Label, cross: f32) -> f32 {
+        let mut end = 0.0f32;
+        for o in &label.objects {
+            let needed = match (&o.kind, label.orientation) {
+                (Kind::Text { text, font, bold, italic, size, auto_fit, .. }, Orientation::Landscape) => {
+                    let spec = TextSpec { text, font, bold: *bold, italic: *italic };
+                    let size = if *auto_fit {
+                        let (_, th) = self.measure(&spec, 100.0);
+                        if th > 0.0 { (100.0 * o.h.min(cross) / th).min(MAX_TAPE_FONT) } else { 24.0 }
+                    } else {
+                        *size
+                    };
+                    o.x + self.measure(&spec, size).0 + 6.0
+                }
+                (_, Orientation::Landscape) => o.x + o.w,
+                (_, Orientation::Portrait) => o.y + o.h,
+            };
+            end = end.max(needed);
+        }
+        // The QL-700 cannot cut pieces shorter than about 12.7 mm.
+        end.ceil().clamp(36.0, 2800.0)
+    }
+
+    pub fn render(&mut self, label: &Label) -> anyhow::Result<Bitmap> {
+        label.validate()?;
+        let (cw, ch) = self.canvas_pt(label)?;
+        let (pw, ph) = ((cw * PX_PER_PT).round() as u32, (ch * PX_PER_PT).round() as u32);
+        let mut canvas = Pixmap::new(pw, ph).ok_or_else(|| anyhow::anyhow!("Etikett zu groß"))?;
+        canvas.fill(tiny_skia::Color::WHITE);
+
+        let auto_long = media(&label.media)?.page_length.is_none() && label.length.is_none();
+        for o in &label.objects {
+            let mut o = o.clone();
+            // On auto-length tape a text box follows the tape length.
+            if auto_long && matches!(o.kind, Kind::Text { .. }) && o.rotation == 0.0 {
+                if label.orientation == Orientation::Landscape {
+                    o.w = (cw - o.x).max(1.0);
+                }
+            }
+            let layer = self.object(&o)?;
+            let (x, y) = (o.x * PX_PER_PT, o.y * PX_PER_PT);
+            let (cx, cy) = (x + layer.width() as f32 / 2.0, y + layer.height() as f32 / 2.0);
+            canvas.draw_pixmap(
+                0,
+                0,
+                layer.as_ref(),
+                &PixmapPaint::default(),
+                Transform::from_translate(x, y).post_rotate_at(o.rotation, cx, cy),
+                None,
+            );
+        }
+        let pixels = canvas.pixels().iter().map(|p| if luma(p.red(), p.green(), p.blue()) < 128.0 { 0 } else { 255 }).collect();
+        Ok(Bitmap { width: pw, height: ph, pixels })
+    }
+
+    fn object(&mut self, o: &Object) -> anyhow::Result<Pixmap> {
+        let (w, h) = (((o.w * PX_PER_PT).round() as u32).max(1), ((o.h * PX_PER_PT).round() as u32).max(1));
+        let mut layer = Pixmap::new(w, h).ok_or_else(|| anyhow::anyhow!("Objekt zu groß"))?;
+        match &o.kind {
+            Kind::Text { text, font, bold, italic, size, auto_fit, align } => {
+                let spec = TextSpec { text, font, bold: *bold, italic: *italic };
+                let px = if *auto_fit { self.fit(&spec, w as f32, h as f32) } else { size * PX_PER_PT };
+                self.draw_text(&mut layer, &spec, px, *align);
+            }
+            Kind::Symbol { font, code } => {
+                let ch = char::from_u32(*code).unwrap_or('?').to_string();
+                // Brother's symbol fonts; a missing one shows as an empty box.
+                if self.has_font(font) {
+                    let spec = TextSpec { text: &ch, font, bold: false, italic: false };
+                    let px = self.fit(&spec, w as f32, h as f32);
+                    self.draw_text(&mut layer, &spec, px, Align::Center);
+                } else {
+                    stroke_rect(&mut layer, 2.0 * PX_PER_PT, 0.0);
+                }
+            }
+            Kind::Rect { stroke, radius } => stroke_rect(&mut layer, stroke * PX_PER_PT, radius * PX_PER_PT),
+            Kind::Image { file } => {
+                let path = self.image_path(file);
+                let img = image::open(&path).map_err(|e| anyhow::anyhow!("Bild {}: {e}", path.display()))?;
+                draw_image(&mut layer, &img);
+            }
+        }
+        Ok(layer)
+    }
+
+    pub fn image_path(&self, file: &str) -> PathBuf {
+        let p = Path::new(file);
+        if p.is_absolute() { p.into() } else { self.image_dir.join(p) }
+    }
+
+    fn draw_text(&mut self, layer: &mut Pixmap, spec: &TextSpec, size: f32, align: Align) {
+        let buffer = self.layout(spec, size);
+        let runs: Vec<_> = buffer.layout_runs().collect();
+        let total = runs.iter().fold(0.0f32, |h, r| h.max(r.line_top + r.line_height));
+        let (w, h) = (layer.width() as i32, layer.height() as i32);
+        let top = ((h as f32 - total) / 2.0).round() as i32;
+        for run in &runs {
+            let left = match align {
+                Align::Left => 0.0,
+                Align::Center => (w as f32 - run.line_w) / 2.0,
+                Align::Right => w as f32 - run.line_w,
+            }
+            .round() as i32;
+            for glyph in run.glyphs {
+                let physical = glyph.physical((0.0, 0.0), 1.0);
+                let pixels = layer.pixels_mut();
+                self.cache.with_pixels(&mut self.fonts, physical.cache_key, Color::rgb(0, 0, 0), |x, y, color| {
+                    let px = left + physical.x + x;
+                    let py = top + run.line_y.round() as i32 + physical.y + y;
+                    if color.a() >= 128 && px >= 0 && py >= 0 && px < w && py < h {
+                        if let Some(black) = PremultipliedColorU8::from_rgba(0, 0, 0, 255) {
+                            pixels[(py * w + px) as usize] = black;
+                        }
+                    }
+                });
+            }
+        }
+    }
+}
+
+fn dfont_fonts() -> Vec<Vec<u8>> {
+    let dirs = [Some(PathBuf::from("/Library/Fonts")), dirs::font_dir()];
+    dirs.into_iter()
+        .flatten()
+        .filter_map(|d| std::fs::read_dir(d).ok())
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "dfont"))
+        .filter_map(|p| std::fs::read(p).ok())
+        .flat_map(|data| dfont_sfnts(&data).unwrap_or_default())
+        .collect()
+}
+
+/// The `sfnt` resources of a data-fork resource file.
+fn dfont_sfnts(data: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let be = |at: usize, n: usize| -> Option<usize> {
+        data.get(at..at.checked_add(n)?).map(|b| b.iter().fold(0, |v, x| v << 8 | *x as usize))
+    };
+    let (data_start, map) = (be(0, 4)?, be(4, 4)?);
+    let types = map + be(map + 24, 2)?;
+    let count = (be(types, 2)? + 1) & 0xffff;
+    let mut out = Vec::new();
+    for i in 0..count {
+        let entry = types + 2 + i * 8;
+        if data.get(entry..entry + 4)? != b"sfnt" {
+            continue;
+        }
+        let refs = types + be(entry + 6, 2)?;
+        for r in 0..=be(entry + 4, 2)? {
+            let at = data_start + be(refs + r * 12 + 5, 3)?;
+            let len = be(at, 4)?;
+            out.push(data.get(at + 4..(at + 4).checked_add(len)?)?.to_vec());
+        }
+    }
+    Some(out)
+}
+
+fn luma(r: u8, g: u8, b: u8) -> f32 {
+    0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32
+}
+
+fn stroke_rect(layer: &mut Pixmap, stroke: f32, radius: f32) {
+    let (w, h) = (layer.width() as f32, layer.height() as f32);
+    let inset = stroke / 2.0;
+    let (l, t, r, b) = (inset, inset, w - inset, h - inset);
+    if r <= l || b <= t {
+        return;
+    }
+    let rad = radius.min((r - l) / 2.0).min((b - t) / 2.0).max(0.0);
+    let mut pb = PathBuilder::new();
+    pb.move_to(l + rad, t);
+    pb.line_to(r - rad, t);
+    pb.quad_to(r, t, r, t + rad);
+    pb.line_to(r, b - rad);
+    pb.quad_to(r, b, r - rad, b);
+    pb.line_to(l + rad, b);
+    pb.quad_to(l, b, l, b - rad);
+    pb.line_to(l, t + rad);
+    pb.quad_to(l, t, l + rad, t);
+    pb.close();
+    if let Some(path) = pb.finish() {
+        let mut paint = Paint::default();
+        paint.set_color(tiny_skia::Color::BLACK);
+        layer.stroke_path(&path, &paint, &Stroke { width: stroke, ..Stroke::default() }, Transform::identity(), None);
+    }
+}
+
+/// Fit the picture into the box keeping its aspect, then dither to 1 bit.
+fn draw_image(layer: &mut Pixmap, img: &image::DynamicImage) {
+    let (w, h) = (layer.width(), layer.height());
+    let scaled = img.resize(w, h, image::imageops::FilterType::CatmullRom).to_rgba8();
+    let (sw, sh) = scaled.dimensions();
+    let mut gray: Vec<f32> = scaled
+        .pixels()
+        .map(|p| {
+            let a = p[3] as f32 / 255.0;
+            luma(p[0], p[1], p[2]) * a + 255.0 * (1.0 - a)
+        })
+        .collect();
+    // Floyd–Steinberg; pure black/white art passes through unchanged.
+    let (x0, y0) = ((w - sw) / 2, (h - sh) / 2);
+    let pixels = layer.pixels_mut();
+    for y in 0..sh {
+        for x in 0..sw {
+            let i = (y * sw + x) as usize;
+            let new = if gray[i] < 128.0 { 0.0 } else { 255.0 };
+            let err = gray[i] - new;
+            for (dx, dy, f) in [(1i64, 0i64, 7.0), (-1, 1, 3.0), (0, 1, 5.0), (1, 1, 1.0)] {
+                let (nx, ny) = (x as i64 + dx, y as i64 + dy);
+                if nx >= 0 && nx < sw as i64 && ny < sh as i64 {
+                    gray[(ny as u32 * sw + nx as u32) as usize] += err * f / 16.0;
+                }
+            }
+            if new == 0.0 {
+                if let Some(black) = PremultipliedColorU8::from_rgba(0, 0, 0, 255) {
+                    pixels[((y + y0) * w + x + x0) as usize] = black;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn renderer() -> Renderer {
+        Renderer::new(std::env::temp_dir())
+    }
+
+    fn black_bounds(b: &Bitmap) -> (u32, u32, u32, u32) {
+        let (mut l, mut t, mut r, mut btm) = (b.width, b.height, 0, 0);
+        for (i, p) in b.pixels.iter().enumerate() {
+            if *p == 0 {
+                let (x, y) = (i as u32 % b.width, i as u32 / b.width);
+                (l, t, r, btm) = (l.min(x), t.min(y), r.max(x), btm.max(y));
+            }
+        }
+        (l, t, r, btm)
+    }
+
+    #[test]
+    fn die_cut_has_printer_dot_size_and_centred_ink() {
+        let b = renderer().render(&Label::text("29x90", "Apfelmus").unwrap()).unwrap();
+        assert_eq!((b.width, b.height), (991, 306));
+        let (l, t, r, btm) = black_bounds(&b);
+        assert!(r - l > 700, "auto-fit should fill the width, got {}", r - l);
+        assert!(btm - t > 120);
+        let off = (l as i32) - (b.width as i32 - 1 - r as i32);
+        assert!(off.abs() < 40, "not centred: {off}");
+    }
+
+    #[test]
+    fn continuous_tape_grows_with_text() {
+        let mut r = renderer();
+        let short = r.render(&Label::text("62", "Ab").unwrap()).unwrap();
+        let long = r.render(&Label::text("62", "Ein sehr viel längerer Text").unwrap()).unwrap();
+        assert!(long.width > 2 * short.width);
+        assert_eq!(short.height, long.height);
+    }
+
+    #[test]
+    fn broken_dfont_is_ignored() {
+        assert!(dfont_sfnts(&[0xff; 64]).is_none());
+        assert!(dfont_sfnts(b"x").is_none());
+    }
+
+    #[test]
+    fn short_word_on_wide_tape_stays_short() {
+        let b = renderer().render(&Label::text("62", "Apfelmus").unwrap()).unwrap();
+        assert!(b.width < 1500, "{} dots", b.width);
+    }
+
+    #[test]
+    fn portrait_swaps_canvas() {
+        let mut label = Label::text("29x90", "x").unwrap();
+        label.orientation = Orientation::Portrait;
+        label.objects[0].w = 73.0;
+        label.objects[0].h = 200.0;
+        let b = renderer().render(&label).unwrap();
+        assert_eq!((b.width, b.height), (306, 991));
+    }
+}

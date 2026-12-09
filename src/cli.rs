@@ -1,0 +1,186 @@
+use crate::library::Library;
+use crate::model::Label;
+use crate::ops::{self, Source};
+use crate::render::Renderer;
+use crate::settings::{self, Settings};
+use anyhow::Context;
+use clap::{Args, Parser, Subcommand};
+use serde_json::json;
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(name = "openlabelr", version, about = "Etiketten für den Brother QL-700. Ohne Befehl startet die App.")]
+pub struct Cli {
+    /// Maschinenlesbare Ausgabe
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    pub command: Option<Cmd>,
+}
+
+#[derive(Args)]
+pub struct From {
+    /// Name der Vorlage
+    template: Option<String>,
+    #[arg(long)]
+    text: Option<String>,
+    /// Bild oder PDF
+    #[arg(long)]
+    file: Option<String>,
+    /// 29x90, 62x100, 62x29, 29, 62
+    #[arg(long)]
+    media: Option<String>,
+    /// Platzhalter füllen: --set inhalt=Apfelmus
+    #[arg(long = "set", value_name = "FELD=WERT")]
+    set: Vec<String>,
+}
+
+#[derive(Subcommand)]
+pub enum Cmd {
+    /// Vorlagen auflisten
+    List,
+    /// Etikett drucken
+    Print {
+        #[command(flatten)]
+        from: From,
+        #[arg(long, default_value_t = 1)]
+        copies: u32,
+    },
+    /// Vorschau als PNG speichern
+    Render {
+        #[command(flatten)]
+        from: From,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Vorlage aus Etikett-JSON anlegen
+    New {
+        name: String,
+        #[arg(long)]
+        json_file: PathBuf,
+    },
+    /// Etikett per KI erzeugen (druckt nie)
+    Generate {
+        description: String,
+        #[arg(long, default_value = "29x90")]
+        media: String,
+        #[arg(long)]
+        save: Option<String>,
+    },
+    /// .lbx-Dateien übernehmen
+    Import { files: Vec<PathBuf> },
+    /// KI-Endpunkt und Bibliothek einstellen
+    Config {
+        #[arg(long)]
+        ai_url: Option<String>,
+        #[arg(long)]
+        ai_model: Option<String>,
+        /// Schlüssel von der Standardeingabe in den Schlüsselbund legen
+        #[arg(long)]
+        ai_key_stdin: bool,
+        #[arg(long)]
+        library: Option<String>,
+    },
+    /// Drucker prüfen
+    Status,
+    /// MCP-Server über stdio starten
+    Mcp,
+}
+
+fn source(from: From) -> anyhow::Result<Source> {
+    let values = from
+        .set
+        .iter()
+        .map(|s| s.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())).with_context(|| format!("--set erwartet FELD=WERT, nicht „{s}“")))
+        .collect::<anyhow::Result<_>>()?;
+    Ok(Source { template: from.template, text: from.text, file: from.file, label: None, media: from.media, values })
+}
+
+pub fn run(cli: Cli, command: Cmd) -> anyhow::Result<()> {
+    let library = Library::open_default();
+    let renderer = || Renderer::new(library.image_dir());
+    let out = |human: String, machine: serde_json::Value| {
+        if cli.json {
+            println!("{machine}");
+        } else {
+            println!("{human}");
+        }
+    };
+    match command {
+        Cmd::List => {
+            let names = library.list();
+            out(names.join("\n"), json!({ "templates": names }));
+        }
+        Cmd::Print { from, copies } => {
+            let label = ops::resolve(&library, &source(from)?)?;
+            let message = crate::print::print(&mut renderer(), &label, copies)?;
+            out(message.clone(), json!({ "result": message }));
+        }
+        Cmd::Render { from, out: path } => {
+            let label = ops::resolve(&library, &source(from)?)?;
+            std::fs::write(&path, renderer().render(&label)?.png()?)?;
+            out(path.display().to_string(), json!({ "file": path }));
+        }
+        Cmd::New { name, json_file } => {
+            let label: Label = serde_json::from_str(&std::fs::read_to_string(&json_file)?).context("ungültiges Etikett-JSON")?;
+            let name = library.save(&name, &label)?;
+            out(format!("gespeichert: {name}"), json!({ "template": name }));
+        }
+        Cmd::Generate { description, media, save } => {
+            let label = crate::ai::generate(&Settings::load(), &description, &media)?;
+            if let Some(name) = &save {
+                library.save(name, &label)?;
+            }
+            out(serde_json::to_string_pretty(&label)?, json!({ "label": label, "saved": save }));
+        }
+        Cmd::Import { files } => {
+            anyhow::ensure!(!files.is_empty(), "keine Dateien angegeben");
+            let renderer = renderer();
+            let mut results = Vec::new();
+            let mut failed = 0;
+            for file in files {
+                match ops::import_lbx(&library, &renderer, &file) {
+                    Ok((name, warnings)) => results.push(json!({ "file": file, "template": name, "warnings": warnings })),
+                    Err(e) => {
+                        failed += 1;
+                        results.push(json!({ "file": file, "error": format!("{e:#}") }));
+                    }
+                }
+            }
+            let human: Vec<String> = results
+                .iter()
+                .map(|r| match r.get("error") {
+                    Some(e) => format!("FEHLER {}: {e}", r["file"]),
+                    None => format!("{} {}", r["template"], r["warnings"]),
+                })
+                .collect();
+            out(human.join("\n"), json!({ "imported": results }));
+            anyhow::ensure!(failed == 0, "{failed} Datei(en) nicht importiert");
+        }
+        Cmd::Config { ai_url, ai_model, ai_key_stdin, library: dir } => {
+            let mut s = Settings::load();
+            s.ai_base_url = ai_url.unwrap_or(s.ai_base_url);
+            s.ai_model = ai_model.unwrap_or(s.ai_model);
+            s.library = dir.or(s.library);
+            s.save()?;
+            if ai_key_stdin {
+                let mut key = String::new();
+                std::io::stdin().read_line(&mut key)?;
+                settings::set_api_key(key.trim())?;
+            }
+            out(
+                format!("KI: {} ({})\nBibliothek: {}", s.ai_base_url, s.ai_model, Library::open_default().dir.display()),
+                json!({ "ai_url": s.ai_base_url, "ai_model": s.ai_model, "library": Library::open_default().dir }),
+            );
+        }
+        Cmd::Status => {
+            let st = crate::print::status();
+            out(
+                format!("{}: {}\n{}", st.printer, if st.connected { "verbunden" } else { "nicht gefunden" }, st.queue),
+                serde_json::to_value(&st)?,
+            );
+        }
+        Cmd::Mcp => crate::mcp::serve(std::io::stdin().lock(), std::io::stdout().lock(), library)?,
+    }
+    Ok(())
+}
