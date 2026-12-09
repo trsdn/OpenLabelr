@@ -8,6 +8,21 @@ pub struct Suggestion {
     pub label: Label,
 }
 
+/// A trailing " x6" or " ×6" (1 to 99) is a quantity, not label text.
+pub fn quantity(input: &str) -> (&str, Option<u32>) {
+    let input = input.trim_end();
+    let Some((head, tail)) = input.rsplit_once(char::is_whitespace) else { return (input, None) };
+    let count = tail
+        .strip_prefix(['x', 'X', '×'])
+        .filter(|d| d.chars().all(|c| c.is_ascii_digit()))
+        .and_then(|d| d.parse().ok())
+        .filter(|n| (1..=crate::print::MAX_COPIES).contains(n));
+    match count {
+        Some(n) => (head.trim_end(), Some(n)),
+        None => (input, None),
+    }
+}
+
 /// "Erdbeermarmelade, heute eingekocht" -> title and detail; "heute" becomes the date.
 pub fn split(input: &str) -> (String, String) {
     let input = input.trim();
@@ -26,7 +41,7 @@ pub fn from_parts(title: &str, detail: &str, symbol: Option<u32>, media_id: &str
     let codes = symbol.map(|c| vec![c]).unwrap_or_else(|| symbols::find(&format!("{title} {detail}")));
     let mut all = layouts(media_id, title, &detail, &codes).unwrap_or_default();
     all.retain(|s| s.source != "Groß");
-    all.sort_by_key(|s| s.source != "Mit Symbol");
+    all.sort_by_key(|s| !s.source.starts_with("Mit Symbol"));
     all.truncate(2);
     all
 }
@@ -67,7 +82,7 @@ fn layouts(media_id: &str, title: &str, detail: &str, codes: &[u32]) -> anyhow::
             text(pad, h * 0.68, w - 2.0 * pad, h * 0.27, below, false, Align::Center),
         ],
     ));
-    for &code in codes.iter().take(2) {
+    for (n, &code) in codes.iter().take(2).enumerate() {
         let icon = (h - 8.0).min(w * 0.3);
         let left = icon + 3.0 * pad;
         let mut objects = vec![Object {
@@ -84,7 +99,8 @@ fn layouts(media_id: &str, title: &str, detail: &str, codes: &[u32]) -> anyhow::
             objects.push(text(left, 3.0, w - left - pad, h * 0.6, title, true, Align::Left));
             objects.push(text(left, h * 0.66, w - left - pad, h * 0.28, detail, false, Align::Left));
         }
-        all.push(make("Mit Symbol", objects));
+        // Sources identify tiles, so the second symbol layout needs its own name.
+        all.push(make(&if n == 0 { "Mit Symbol".into() } else { format!("Mit Symbol {}", n + 1) }, objects));
     }
     all.push(make(
         "Rahmen",
@@ -165,6 +181,16 @@ mod tests {
     fn splits_title_and_today() {
         assert_eq!(split("Apfelmus, heute eingekocht"), ("Apfelmus".into(), "{datum} eingekocht".into()));
         assert_eq!(split(" Kiste "), ("Kiste".into(), String::new()));
+    }
+
+    #[test]
+    fn trailing_quantity_is_not_label_text() {
+        assert_eq!(quantity("Apfelmus x6"), ("Apfelmus", Some(6)));
+        assert_eq!(quantity("Apfelmus, heute ×12 "), ("Apfelmus, heute", Some(12)));
+        assert_eq!(quantity("Kiste X99"), ("Kiste", Some(99)));
+        for plain in ["Apfelmus x0", "Apfelmus x100", "Apfelmus x", "x6", "Apfelmus6 x6x", "Apfelmus x+6", "Axt x 6", "Max"] {
+            assert_eq!(quantity(plain), (plain, None), "{plain}");
+        }
     }
 
     #[test]
