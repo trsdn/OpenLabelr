@@ -52,7 +52,7 @@ const LONG_LABEL_MM: f32 = 100.0;
 
 pub fn run(start: Option<String>) -> anyhow::Result<()> {
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1180.0, 760.0]).with_min_inner_size([900.0, 560.0]),
+        viewport: egui::ViewportBuilder::default().with_inner_size([1180.0, 760.0]).with_min_inner_size([930.0, 560.0]),
         ..Default::default()
     };
     eframe::run_native("OpenLabelr", options, Box::new(move |cc| {
@@ -243,7 +243,7 @@ fn structure_alike(a: &Label, b: &Label, canvas: (f32, f32)) -> bool {
     a.media == b.media && a.orientation == b.orientation && a.objects.len() == b.objects.len() && pair(&a.objects, &b.objects, &mut vec![false; b.objects.len()], &near)
 }
 
-/// How an object is called in the "Anpassen" list: "Text: Sekt", "Rahmen", "Linie" …
+/// How an object is called in the object list: "Text: Sekt", "Rahmen", "Linie" …
 fn object_name(o: &Object) -> String {
     match &o.kind {
         Kind::Text { text, .. } => {
@@ -298,17 +298,314 @@ fn new_line(canvas: (f32, f32)) -> Object {
     Object { x: 4.0, y: canvas.1 / 2.0 - 1.0, w: (canvas.0 - 8.0).max(8.0), h: 2.0, rotation: 0.0, kind: Kind::Line { stroke: 1.5, style: LineStyle::Solid } }
 }
 
-fn style_box(ui: &mut egui::Ui, style: &mut LineStyle) {
-    let name = |s: LineStyle| match s {
-        LineStyle::Solid => "Durchgezogen",
-        LineStyle::Dashed => "Gestrichelt",
-        LineStyle::Dotted => "Gepunktet",
-        LineStyle::Double => "Doppelt",
+/// What the "Einfügen" buttons add.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Insert {
+    Text,
+    Frame,
+    Line,
+    Code,
+    Image,
+    Paste,
+}
+
+/// The tools for the selected object.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum ObjectAction {
+    Front,
+    Back,
+    Duplicate,
+    Delete,
+}
+
+/// Width of the right panel: room for a label column and a control column.
+const PANEL_WIDTH: f32 = 330.0;
+const LABEL_COL: f32 = 92.0;
+
+/// What an inspector button draws. All of it is painted, so no font has to carry the glyphs.
+#[derive(Clone, Copy, PartialEq)]
+enum Icon {
+    Text,
+    Frame,
+    Ellipse,
+    Line,
+    Code,
+    Image,
+    Symbol,
+    Paste,
+    Gear,
+    Front,
+    Back,
+    Copy,
+    Trash,
+    Bold,
+    Italic,
+    Underline,
+    /// Lines flush left, centred, flush right (0, 1, 2).
+    Horiz(u8),
+    /// Text at the top, the middle, the bottom of a box.
+    Vert(u8),
+    Dash(LineStyle),
+    Word(&'static str),
+}
+
+fn kind_icon(kind: &Kind) -> Icon {
+    match kind {
+        Kind::Text { .. } => Icon::Text,
+        Kind::Rect { shape: Shape::Ellipse, .. } => Icon::Ellipse,
+        Kind::Rect { .. } => Icon::Frame,
+        Kind::Line { .. } => Icon::Line,
+        Kind::Symbol { .. } => Icon::Symbol,
+        Kind::Image { .. } => Icon::Image,
+        Kind::Code { .. } => Icon::Code,
+    }
+}
+
+/// Paint `icon` centred in `rect`; `bg` is what overlapping shapes are covered with.
+fn paint_icon(painter: &egui::Painter, rect: egui::Rect, icon: Icon, color: egui::Color32, bg: egui::Color32) {
+    let b = egui::Rect::from_center_size(rect.center(), egui::vec2(14.0, 14.0));
+    let p = |x: f32, y: f32| b.min + egui::vec2(x, y);
+    let stroke = egui::Stroke::new(1.5, color);
+    let bar = egui::Stroke::new(2.0, color);
+    let r = |x: f32, y: f32, w: f32, h: f32| egui::Rect::from_min_size(p(x, y), egui::vec2(w, h));
+    let line = |a: egui::Pos2, c: egui::Pos2, s: egui::Stroke| {
+        painter.line_segment([a, c], s);
     };
-    egui::ComboBox::from_id_salt("linestyle").selected_text(name(*style)).show_ui(ui, |ui| {
-        for s in [LineStyle::Solid, LineStyle::Dashed, LineStyle::Dotted, LineStyle::Double] {
-            ui.selectable_value(style, s, name(s));
+    let outline = |rect: egui::Rect, fill: egui::Color32| {
+        painter.rect(rect, 1.5, fill, stroke, egui::StrokeKind::Inside);
+    };
+    match icon {
+        Icon::Text => {
+            line(p(1.0, 2.0), p(13.0, 2.0), bar);
+            line(p(7.0, 2.0), p(7.0, 13.0), bar);
         }
+        Icon::Frame => outline(r(1.0, 2.0, 12.0, 10.0), egui::Color32::TRANSPARENT),
+        Icon::Ellipse => {
+            painter.add(egui::Shape::ellipse_stroke(b.center(), egui::vec2(6.0, 4.8), stroke));
+        }
+        Icon::Line => line(p(0.5, 10.0), p(13.5, 4.0), bar),
+        Icon::Code => {
+            for (x, y) in [(1.0, 1.0), (8.0, 1.0), (1.0, 8.0)] {
+                outline(r(x, y, 5.0, 5.0), egui::Color32::TRANSPARENT);
+            }
+            for (x, y) in [(8.5, 8.5), (11.5, 11.5), (11.5, 8.5)] {
+                painter.rect_filled(r(x, y, 2.0, 2.0), 0.0, color);
+            }
+        }
+        Icon::Image => {
+            outline(r(1.0, 2.0, 12.0, 10.0), egui::Color32::TRANSPARENT);
+            painter.add(egui::Shape::line(vec![p(2.0, 11.0), p(5.5, 7.0), p(8.0, 9.5), p(10.0, 7.5), p(12.0, 10.0)], egui::Stroke::new(1.3, color)));
+            painter.circle_filled(p(10.0, 4.8), 1.3, color);
+        }
+        Icon::Symbol => {
+            let points: Vec<egui::Pos2> = (0..10)
+                .map(|k| {
+                    let angle = std::f32::consts::PI * (k as f32 / 5.0) - std::f32::consts::FRAC_PI_2;
+                    let radius = if k % 2 == 0 { 6.8 } else { 2.9 };
+                    b.center() + egui::vec2(angle.cos(), angle.sin()) * radius + egui::vec2(0.0, 0.5)
+                })
+                .collect();
+            painter.add(egui::Shape::closed_line(points, egui::Stroke::new(1.3, color)));
+        }
+        Icon::Paste => {
+            outline(r(2.0, 2.5, 10.0, 11.0), egui::Color32::TRANSPARENT);
+            painter.rect_filled(r(4.5, 0.5, 5.0, 3.5), 1.0, color);
+        }
+        Icon::Gear => {
+            painter.circle_stroke(b.center(), 4.2, stroke);
+            painter.circle_stroke(b.center(), 1.4, egui::Stroke::new(1.2, color));
+            for k in 0..8 {
+                let a = std::f32::consts::FRAC_PI_4 * k as f32;
+                let d = egui::vec2(a.cos(), a.sin());
+                line(b.center() + d * 5.2, b.center() + d * 7.0, egui::Stroke::new(2.2, color));
+            }
+        }
+        Icon::Front => {
+            outline(r(0.5, 5.5, 8.0, 8.0), egui::Color32::TRANSPARENT);
+            painter.rect_filled(r(5.5, 0.5, 8.0, 8.0), 1.5, color);
+        }
+        Icon::Back => {
+            painter.rect_filled(r(0.5, 5.5, 8.0, 8.0), 1.5, color);
+            outline(r(5.5, 0.5, 8.0, 8.0), bg);
+        }
+        Icon::Copy => {
+            outline(r(0.5, 0.5, 8.0, 8.0), egui::Color32::TRANSPARENT);
+            outline(r(5.5, 5.5, 8.0, 8.0), bg);
+        }
+        Icon::Trash => {
+            line(p(1.5, 3.5), p(12.5, 3.5), stroke);
+            painter.add(egui::Shape::line(vec![p(5.0, 3.5), p(5.0, 1.5), p(9.0, 1.5), p(9.0, 3.5)], egui::Stroke::new(1.2, color)));
+            painter.add(egui::Shape::line(vec![p(3.0, 5.0), p(3.8, 13.0), p(10.2, 13.0), p(11.0, 5.0)], stroke));
+            line(p(7.0, 6.0), p(7.0, 11.5), egui::Stroke::new(1.2, color));
+        }
+        Icon::Bold | Icon::Italic | Icon::Underline => {
+            let (text, italics, underline) = match icon {
+                Icon::Bold => ("B", false, false),
+                Icon::Italic => ("I", true, false),
+                _ => ("U", false, true),
+            };
+            let format = egui::TextFormat { font_id: egui::FontId::proportional(15.0), color, italics, underline: if underline { egui::Stroke::new(1.3, color) } else { egui::Stroke::NONE }, ..Default::default() };
+            let galley = painter.layout_job(egui::text::LayoutJob::single_section(text.into(), format));
+            let at = rect.center() - galley.size() / 2.0;
+            painter.galley(at, galley.clone(), color);
+            if icon == Icon::Bold {
+                painter.galley(at + egui::vec2(0.7, 0.0), galley, color);
+            }
+        }
+        Icon::Horiz(i) => {
+            for (k, len) in [12.0, 7.0, 10.0].into_iter().enumerate() {
+                let x = 1.0 + (12.0 - len) * i as f32 / 2.0;
+                line(p(x, 2.5 + 4.5 * k as f32), p(x + len, 2.5 + 4.5 * k as f32), stroke);
+            }
+        }
+        Icon::Vert(i) => {
+            painter.rect_stroke(r(0.5, 0.5, 13.0, 13.0), 1.5, egui::Stroke::new(1.0, color.gamma_multiply(0.45)), egui::StrokeKind::Inside);
+            let top = [2.5, 5.0, 7.5][i as usize];
+            line(p(3.0, top + 0.5), p(11.0, top + 0.5), stroke);
+            line(p(3.0, top + 3.5), p(9.0, top + 3.5), stroke);
+        }
+        Icon::Dash(style) => {
+            let (x0, x1, y) = (rect.left() + 8.0, rect.right() - 8.0, rect.center().y);
+            let h = |y: f32, s: egui::Stroke| line(egui::pos2(x0, y), egui::pos2(x1, y), s);
+            match style {
+                LineStyle::Solid => h(y, bar),
+                LineStyle::Double => {
+                    h(y - 2.0, egui::Stroke::new(1.4, color));
+                    h(y + 2.0, egui::Stroke::new(1.4, color));
+                }
+                LineStyle::Dashed => {
+                    let mut x = x0;
+                    while x < x1 {
+                        line(egui::pos2(x, y), egui::pos2((x + 5.0).min(x1), y), bar);
+                        x += 8.0;
+                    }
+                }
+                LineStyle::Dotted => {
+                    let mut x = x0 + 1.0;
+                    while x <= x1 {
+                        painter.circle_filled(egui::pos2(x, y), 1.2, color);
+                        x += 4.5;
+                    }
+                }
+            }
+        }
+        Icon::Word(text) => {
+            painter.text(rect.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(13.0), color);
+        }
+    }
+}
+
+/// A button with a painted icon and a word, or the icon alone.
+fn tool_button(ui: &mut egui::Ui, size: egui::Vec2, icon: Icon, word: &str, enabled: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(size, if enabled { egui::Sense::click() } else { egui::Sense::hover() });
+    let visuals = if enabled { *ui.style().interact(&response) } else { ui.visuals().widgets.noninteractive };
+    let mut color = ui.visuals().text_color();
+    if !enabled {
+        color = color.gamma_multiply(0.35);
+    }
+    let fill = if enabled { visuals.weak_bg_fill } else { egui::Color32::TRANSPARENT };
+    let painter = ui.painter();
+    painter.rect(rect, 6.0, fill, egui::Stroke::new(1.0, visuals.bg_stroke.color), egui::StrokeKind::Inside);
+    let bg = if enabled { visuals.weak_bg_fill } else { ui.visuals().panel_fill };
+    if word.is_empty() {
+        paint_icon(painter, rect, icon, color, bg);
+    } else {
+        let galley = painter.layout_no_wrap(word.into(), egui::FontId::proportional(14.0), color);
+        let total = 18.0 + 6.0 + galley.size().x;
+        let left = rect.center().x - total / 2.0;
+        paint_icon(painter, egui::Rect::from_min_size(egui::pos2(left, rect.top()), egui::vec2(18.0, rect.height())), icon, color, bg);
+        painter.galley(egui::pos2(left + 24.0, rect.center().y - galley.size().y / 2.0), galley, color);
+    }
+    response
+}
+
+/// A segmented control: `width` shared between the cells. Returns the cell that was clicked.
+fn segments(ui: &mut egui::Ui, width: f32, cells: &[(Icon, &str)], on: impl Fn(usize) -> bool) -> Option<usize> {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 26.0), egui::Sense::hover());
+    let visuals = ui.visuals().clone();
+    let painter = ui.painter().clone();
+    painter.rect(rect, 6.0, visuals.widgets.inactive.weak_bg_fill, egui::Stroke::new(1.0, visuals.widgets.noninteractive.bg_stroke.color), egui::StrokeKind::Inside);
+    let cell = rect.width() / cells.len() as f32;
+    let mut clicked = None;
+    for (i, (icon, tip)) in cells.iter().enumerate() {
+        let area = egui::Rect::from_min_size(rect.min + egui::vec2(cell * i as f32, 0.0), egui::vec2(cell, rect.height()));
+        let r = ui.interact(area, response.id.with(i), egui::Sense::click()).on_hover_text(*tip);
+        let selected = on(i);
+        if selected {
+            painter.rect_filled(area.shrink(2.0), 4.5, BLUE);
+        } else if r.hovered() {
+            painter.rect_filled(area.shrink(2.0), 4.5, visuals.widgets.hovered.weak_bg_fill);
+        }
+        if i > 0 && !selected && !on(i - 1) {
+            painter.line_segment([area.left_top() + egui::vec2(0.0, 6.0), area.left_bottom() - egui::vec2(0.0, 6.0)], egui::Stroke::new(1.0, visuals.widgets.noninteractive.bg_stroke.color));
+        }
+        let color = if selected { egui::Color32::WHITE } else { visuals.text_color() };
+        paint_icon(&painter, area, *icon, color, visuals.widgets.inactive.weak_bg_fill);
+        if r.clicked() {
+            clicked = Some(i);
+        }
+    }
+    clicked
+}
+
+/// Four buttons: the object turned by 0, 90, 180 or 270 degrees.
+fn rotation_row(ui: &mut egui::Ui, rotation: &mut f32) {
+    let items = [(Icon::Word("0°"), "Nicht gedreht"), (Icon::Word("90°"), "Um 90° gedreht"), (Icon::Word("180°"), "Um 180° gedreht"), (Icon::Word("270°"), "Um 270° gedreht")];
+    if let Some(i) = segments(ui, ui.available_width(), &items, |i| (*rotation - 90.0 * i as f32).abs() < 1.0) {
+        *rotation = 90.0 * i as f32;
+    }
+}
+
+/// One row of the object list: icon and name, blue when selected.
+fn object_row(ui: &mut egui::Ui, o: &Object, selected: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), egui::Sense::click());
+    let visuals = ui.visuals();
+    let color = if selected { egui::Color32::WHITE } else { visuals.text_color() };
+    let painter = ui.painter();
+    if selected {
+        painter.rect_filled(rect, 5.0, BLUE);
+    } else if response.hovered() {
+        painter.rect_filled(rect, 5.0, visuals.widgets.hovered.weak_bg_fill);
+    }
+    paint_icon(painter, egui::Rect::from_min_size(rect.min + egui::vec2(4.0, 0.0), egui::vec2(22.0, rect.height())), kind_icon(&o.kind), color, if selected { BLUE } else { visuals.panel_fill });
+    let mut job = egui::text::LayoutJob::simple_singleline(object_name(o), egui::FontId::proportional(14.0), color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width() - 36.0);
+    let galley = painter.layout_job(job);
+    painter.galley(egui::pos2(rect.left() + 32.0, rect.center().y - galley.size().y / 2.0), galley, color);
+    response
+}
+
+/// A small heading over a group of options.
+fn group(ui: &mut egui::Ui, title: &str) {
+    ui.add_space(8.0);
+    ui.label(egui::RichText::new(title).size(12.5).strong().color(ui.visuals().weak_text_color()));
+}
+
+/// Labels left, controls right, the same column width everywhere.
+fn grid(ui: &mut egui::Ui, id: &str, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Grid::new(id).num_columns(2).min_col_width(LABEL_COL).spacing([8.0, 6.0]).show(ui, add);
+}
+
+/// Line style as drawn samples, thickness in millimetres.
+fn stroke_grid(ui: &mut egui::Ui, stroke: &mut f32, style: &mut LineStyle) {
+    grid(ui, "stroke", |ui| {
+        ui.label("Art");
+        let names = [(Icon::Dash(LineStyle::Solid), "Durchgezogen"), (Icon::Dash(LineStyle::Dashed), "Gestrichelt"), (Icon::Dash(LineStyle::Dotted), "Gepunktet"), (Icon::Dash(LineStyle::Double), "Doppelt")];
+        let all = [LineStyle::Solid, LineStyle::Dashed, LineStyle::Dotted, LineStyle::Double];
+        if let Some(i) = segments(ui, (ui.available_width() - 8.0).max(160.0), &names, |i| *style == all[i]) {
+            *style = all[i];
+        }
+        ui.end_row();
+        ui.label("Stärke");
+        ui.horizontal(|ui| {
+            mm_field(ui, stroke, 0.5..=8.0);
+            for (name, mm) in [("Dünn", 0.35), ("Dick", 1.0)] {
+                if ui.small_button(name).clicked() {
+                    *stroke = edit::to_pt(mm);
+                }
+            }
+        });
+        ui.end_row();
     });
 }
 
@@ -596,6 +893,9 @@ struct App {
     change: String,
     change_job: Option<Answer>,
     symbol_search: String,
+    settings_open: bool,
+    /// The selection the panel last scrolled to.
+    scrolled_to: Option<usize>,
     command_down: bool,
     symbol_pictures: BTreeMap<u32, egui::TextureHandle>,
     library: Library,
@@ -792,6 +1092,8 @@ impl App {
             change: String::new(),
             change_job: None,
             symbol_search: String::new(),
+            settings_open: false,
+            scrolled_to: None,
             command_down: false,
             symbol_pictures: BTreeMap::new(),
             ai_key: String::new(),
@@ -1804,240 +2106,87 @@ impl App {
         }
     }
 
-    /// Add objects and change the selected one.
-    fn adjust(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            let (cw, ch) = self.renderer.canvas_pt(&self.label).unwrap_or((200.0, 70.0));
-            let mut add = None;
-            let mut paste = false;
-            if ui.button("+ Text").clicked() {
-                add = Some(match new_label(&self.label.media).objects.remove(0).kind {
-                    k @ Kind::Text { .. } => Object { x: 4.0, y: 4.0, w: cw * 0.6, h: ch * 0.4, rotation: 0.0, kind: k },
-                    _ => unreachable!("a text label holds text"),
-                });
-            }
-            if ui.button("+ Rahmen").clicked() {
-                add = Some(Object { x: 1.0, y: 1.0, w: cw - 2.0, h: ch - 2.0, rotation: 0.0, kind: Kind::rect(1.5, 4.0) });
-            }
-            if ui.button("+ Linie").clicked() {
-                add = Some(new_line((cw, ch)));
-            }
-            if ui.button("+ Code").clicked() {
+    /// Add a new object of this kind and select it.
+    fn insert(&mut self, what: Insert) {
+        let (cw, ch) = self.renderer.canvas_pt(&self.label).unwrap_or((200.0, 70.0));
+        let add = match what {
+            Insert::Text => Some(match new_label(&self.label.media).objects.remove(0).kind {
+                k @ Kind::Text { .. } => Object { x: 4.0, y: 4.0, w: cw * 0.6, h: ch * 0.4, rotation: 0.0, kind: k },
+                _ => unreachable!("a text label holds text"),
+            }),
+            Insert::Frame => Some(Object { x: 1.0, y: 1.0, w: cw - 2.0, h: ch - 2.0, rotation: 0.0, kind: Kind::rect(1.5, 4.0) }),
+            Insert::Line => Some(new_line((cw, ch))),
+            Insert::Code => {
                 let side = (ch - 8.0).clamp(20.0, 90.0);
-                add = Some(Object { x: 4.0, y: 4.0, w: side, h: side, rotation: 0.0, kind: Kind::Code { data: "https://".into(), symbology: Symbology::Qr } });
+                Some(Object { x: 4.0, y: 4.0, w: side, h: side, rotation: 0.0, kind: Kind::Code { data: "https://".into(), symbology: Symbology::Qr } })
             }
-            if ui.button("Einfügen").on_hover_text("Bild aus der Zwischenablage").clicked() {
-                paste = true;
-            }
-            if ui.button("+ Bild").clicked() {
-                if let Some(file) = rfd::FileDialog::new().add_filter("Bild oder PDF", &["png", "jpg", "jpeg", "bmp", "gif", "pdf"]).pick_file() {
-                    let result = self.library.add_image(&file);
-                    if let Some(file) = self.report(result) {
-                        add = Some(Object { x: 4.0, y: 4.0, w: ch - 8.0, h: ch - 8.0, rotation: 0.0, kind: Kind::image(file) });
-                    }
-                }
-            }
-            if paste {
+            Insert::Image => rfd::FileDialog::new().add_filter("Bild oder PDF", &["png", "jpg", "jpeg", "bmp", "gif", "pdf"]).pick_file().and_then(|file| {
+                let result = self.library.add_image(&file);
+                self.report(result).map(|file| Object { x: 4.0, y: 4.0, w: ch - 8.0, h: ch - 8.0, rotation: 0.0, kind: Kind::image(file) })
+            }),
+            Insert::Paste => {
                 self.paste();
+                None
             }
-            if let Some(object) = add {
-                self.add_object(object);
-                self.focus_text = true;
-            }
-        });
+        };
+        if let Some(object) = add {
+            self.add_object(object);
+            self.focus_text = true;
+        }
+    }
 
-        let mut remove = false;
-        let mut order = None;
-        let count = self.label.objects.len();
-        let canvas = self.renderer.canvas_pt(&self.label).unwrap_or((200.0, 70.0));
-        match self.selected.and_then(|i| self.label.objects.get(i)) {
-            Some(o) => {
-                ui.label(egui::RichText::new(object_name(o)).strong());
-            }
-            None => {
-                ui.label("Objekt auf dem Etikett anklicken – oder hier wählen:");
-                for (i, o) in self.label.objects.iter().enumerate() {
-                    if ui.selectable_label(false, object_name(o)).clicked() {
-                        self.selected = Some(i);
-                    }
-                }
-            }
-        }
-        // The problem of a code is judged on what it will print, placeholders filled.
-        let code_problem = self.selected.and_then(|i| {
-            let shown = self.label.filled(&self.values, &today());
-            let o = shown.objects.get(i)?;
-            match &o.kind {
-                Kind::Code { data, symbology } => code::problem(data, *symbology, o.w, o.h),
-                _ => None,
-            }
-        });
-        if let Some(o) = self.selected.and_then(|i| self.label.objects.get_mut(i)) {
-            egui::Grid::new("geometry").num_columns(4).show(ui, |ui| {
-                ui.label("X");
-                mm_field(ui, &mut o.x, f32::NEG_INFINITY..=f32::INFINITY);
-                ui.label("Y");
-                mm_field(ui, &mut o.y, f32::NEG_INFINITY..=f32::INFINITY);
-                ui.end_row();
-                ui.label("B");
-                mm_field(ui, &mut o.w, 2.0..=2800.0);
-                ui.label("H");
-                mm_field(ui, &mut o.h, 2.0..=2800.0);
-                ui.end_row();
-            });
-            ui.horizontal(|ui| {
-                for (text, horizontal) in [("Waagerecht mittig", true), ("Senkrecht mittig", false)] {
-                    if ui.button(text).clicked() {
-                        let shift = edit::center_shift(edit::visual(o), canvas, horizontal);
-                        if horizontal { o.x += shift } else { o.y += shift }
-                    }
-                }
-            });
-            ui.add(egui::Slider::new(&mut o.rotation, 0.0..=270.0).step_by(90.0).text("Drehung"));
-            match &mut o.kind {
-                Kind::Text { text, font, bold, italic, size, auto_fit, align, invert, underline, valign, line_spacing, spacing } => {
-                    ui.menu_button("Feld einfügen", |ui| {
-                        for (name, placeholder) in FIELDS {
-                            if ui.button(name).clicked() {
-                                text.push_str(placeholder);
-                                ui.close();
-                            }
-                        }
-                    });
-                    egui::ComboBox::from_id_salt("font").width(180.0).selected_text(font.clone()).show_ui(ui, |ui| {
-                        for family in &self.families {
-                            ui.selectable_value(font, family.clone(), family);
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.checkbox(bold, "Fett");
-                        ui.checkbox(italic, "Kursiv");
-                        ui.checkbox(underline, "Unterstrichen");
-                    });
-                    ui.checkbox(invert, "Weiß auf Schwarz");
-                    ui.checkbox(auto_fit, "Größe automatisch");
-                    if !*auto_fit {
-                        ui.add(egui::DragValue::new(size).range(4.0..=400.0).suffix(" pt"));
-                    }
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(align, Align::Left, "Links");
-                        ui.selectable_value(align, Align::Center, "Mitte");
-                        ui.selectable_value(align, Align::Right, "Rechts");
-                    });
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(valign, VAlign::Top, "Oben");
-                        ui.selectable_value(valign, VAlign::Middle, "Mitte");
-                        ui.selectable_value(valign, VAlign::Bottom, "Unten");
-                    });
-                    egui::Grid::new("spacing").num_columns(2).show(ui, |ui| {
-                        ui.label("Zeilenabstand");
-                        ui.add(egui::DragValue::new(line_spacing).range(0.7..=2.0).speed(0.01).fixed_decimals(2));
-                        ui.end_row();
-                        ui.label("Zeichenabstand");
-                        ui.add(egui::DragValue::new(spacing).range(-1.0..=10.0).speed(0.05).fixed_decimals(1).suffix(" pt"));
-                        ui.end_row();
-                    });
-                }
-                Kind::Rect { stroke, radius, style, fill, shape } => {
-                    egui::Grid::new("frame").num_columns(2).show(ui, |ui| {
-                        ui.label("Form");
-                        egui::ComboBox::from_id_salt("shape").selected_text(if *shape == Shape::Rect { "Rechteck" } else { "Ellipse" }).show_ui(ui, |ui| {
-                            ui.selectable_value(shape, Shape::Rect, "Rechteck");
-                            ui.selectable_value(shape, Shape::Ellipse, "Ellipse");
-                        });
-                        ui.end_row();
-                        ui.label("Linie");
-                        mm_field(ui, stroke, 0.5..=8.0);
-                        ui.end_row();
-                        if *shape == Shape::Rect {
-                            ui.label("Ecken");
-                            mm_field(ui, radius, 0.0..=20.0);
-                            ui.end_row();
-                        }
-                        ui.label("Linienart");
-                        style_box(ui, style);
-                        ui.end_row();
-                    });
-                    ui.checkbox(fill, "Gefüllt (schwarz)");
-                    ui.horizontal(|ui| {
-                        for (name, mm_stroke, mm_radius) in [("Eckig", None, Some(0.0)), ("Rund", None, Some(2.0)), ("Dünn", Some(0.35), None), ("Dick", Some(1.0), None)] {
-                            if ui.small_button(name).clicked() {
-                                *stroke = mm_stroke.map_or(*stroke, edit::to_pt);
-                                *radius = mm_radius.map_or(*radius, edit::to_pt);
-                            }
-                        }
-                    });
-                }
-                Kind::Line { stroke, style } => {
-                    egui::Grid::new("line").num_columns(2).show(ui, |ui| {
-                        ui.label("Linie");
-                        mm_field(ui, stroke, 0.5..=8.0);
-                        ui.end_row();
-                        ui.label("Linienart");
-                        style_box(ui, style);
-                        ui.end_row();
-                    });
-                }
-                Kind::Code { data, symbology } => {
-                    ui.label("Inhalt");
-                    let field = if *symbology == Symbology::Qr { egui::TextEdit::multiline(data).desired_rows(3) } else { egui::TextEdit::singleline(data) };
-                    ui.add(field.id(egui::Id::new(CODE_DATA)).desired_width(f32::INFINITY));
-                    if let Some(problem) = &code_problem {
-                        ui.label(egui::RichText::new(problem).color(RED));
-                    }
-                    ui.horizontal(|ui| {
-                        ui.label("Art");
-                        egui::ComboBox::from_id_salt("symbology").selected_text(symbology_name(*symbology)).show_ui(ui, |ui| {
-                            for s in [Symbology::Qr, Symbology::Code128, Symbology::Ean13] {
-                                ui.selectable_value(symbology, s, symbology_name(s));
-                            }
-                        });
-                    });
-                }
-                Kind::Image { mode, invert, .. } => {
-                    ui.horizontal(|ui| {
-                        ui.label("Darstellung");
-                        egui::ComboBox::from_id_salt("imagemode")
-                            .selected_text(match mode {
-                                ImageMode::Auto => "Automatisch",
-                                ImageMode::Line => "Strichzeichnung",
-                                ImageMode::Photo => "Foto",
-                            })
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(mode, ImageMode::Auto, "Automatisch");
-                                ui.selectable_value(mode, ImageMode::Line, "Strichzeichnung");
-                                ui.selectable_value(mode, ImageMode::Photo, "Foto");
-                            });
-                    });
-                    ui.checkbox(invert, "Invertieren");
-                }
-                Kind::Symbol { .. } => {}
-            }
-            if count > 1 {
-                let at = self.selected.unwrap_or(0);
-                ui.horizontal(|ui| {
-                    if ui.add_enabled(at + 1 < count, egui::Button::new("Nach vorn")).on_hover_text("Über alle anderen legen").clicked() {
-                        order = Some(true);
-                    }
-                    if ui.add_enabled(at > 0, egui::Button::new("Nach hinten")).on_hover_text("Unter alle anderen legen").clicked() {
-                        order = Some(false);
-                    }
-                });
-            }
-            remove = count > 1 && ui.button("Objekt entfernen").clicked();
-        }
-        if let Some(to_front) = order {
-            self.move_selected(to_front);
-        }
-        if remove {
-            self.remove_selected();
-        }
+    fn insert_symbol(&mut self, code: u32) {
+        let (cw, ch) = self.renderer.canvas_pt(&self.label).unwrap_or((200.0, 70.0));
+        let side = (ch.min(cw) - 8.0).max(8.0);
+        let kind = Kind::Symbol { font: symbols::FONT.into(), code };
+        self.add_object(Object { x: 4.0, y: 4.0, w: side, h: side, rotation: 0.0, kind });
+    }
 
-        ui.collapsing("Symbol einfügen", |ui| self.symbol_picker(ui));
+    /// A click in the object list: select, or deselect when it was the selected one.
+    fn pick(&mut self, index: usize) {
+        self.selected = if self.selected == Some(index) { None } else { Some(index) };
+    }
+
+    fn object_action(&mut self, action: ObjectAction) {
+        match action {
+            ObjectAction::Front => self.move_selected(true),
+            ObjectAction::Back => self.move_selected(false),
+            ObjectAction::Duplicate => self.duplicate_selected(),
+            ObjectAction::Delete => self.remove_selected(),
+        }
+    }
+
+    /// "Einfügen": one grid of equal buttons.
+    fn insert_section(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("Einfügen").heading());
+        let gap = ui.spacing().item_spacing;
+        let width = ((ui.available_width() - 2.0 * gap.x) / 3.0).floor();
+        let size = egui::vec2(width, 28.0);
+        let mut what = None;
+        egui::Grid::new("insert").num_columns(3).spacing(gap).show(ui, |ui| {
+            let items = [(Icon::Text, "Text", Insert::Text), (Icon::Frame, "Rahmen", Insert::Frame), (Icon::Line, "Linie", Insert::Line), (Icon::Code, "Code", Insert::Code), (Icon::Image, "Bild", Insert::Image)];
+            for (i, (icon, word, insert)) in items.into_iter().enumerate() {
+                if tool_button(ui, size, icon, word, true).clicked() {
+                    what = Some(insert);
+                }
+                if i == 2 {
+                    ui.end_row();
+                }
+            }
+            let button = tool_button(ui, size, Icon::Symbol, "Symbol", true);
+            egui::Popup::from_toggle_button_response(&button).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).width(300.0).show(|ui| self.symbol_picker(ui));
+            ui.end_row();
+        });
+        if tool_button(ui, egui::vec2(ui.available_width(), 28.0), Icon::Paste, "Aus Zwischenablage", true).on_hover_text("Bild oder Datei aus der Zwischenablage einsetzen (⌘V)").clicked() {
+            what = Some(Insert::Paste);
+        }
+        if let Some(what) = what {
+            self.insert(what);
+        }
     }
 
     fn symbol_picker(&mut self, ui: &mut egui::Ui) {
-        ui.add(egui::TextEdit::singleline(&mut self.symbol_search).hint_text("z. B. Werkzeug, Apfel"));
+        ui.add(egui::TextEdit::singleline(&mut self.symbol_search).hint_text("Suchen, z. B. Werkzeug, Apfel").desired_width(f32::INFINITY));
         let codes: Vec<u32> = if self.symbol_search.trim().is_empty() {
             symbols::SYMBOLS.iter().map(|(code, _)| *code).collect()
         } else {
@@ -2048,7 +2197,7 @@ impl App {
             codes
         };
         let mut chosen = None;
-        egui::ScrollArea::vertical().id_salt("symbols").max_height(200.0).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("symbols").max_height(220.0).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 for code in codes {
                     if !self.symbol_pictures.contains_key(&code) {
@@ -2066,14 +2215,333 @@ impl App {
             });
         });
         if let Some(code) = chosen {
-            let (cw, ch) = self.renderer.canvas_pt(&self.label).unwrap_or((200.0, 70.0));
-            let side = (ch.min(cw) - 8.0).max(8.0);
-            let kind = Kind::Symbol { font: symbols::FONT.into(), code };
-            self.add_object(Object { x: 4.0, y: 4.0, w: side, h: side, rotation: 0.0, kind });
+            self.insert_symbol(code);
+            ui.close();
         }
     }
 
-    fn printer_line(&self, ui: &mut egui::Ui) {
+    /// "Objekte": every object of the label, the front one on top, and the tools for the selected one.
+    fn objects_section(&mut self, ui: &mut egui::Ui) {
+        let heading = ui.label(egui::RichText::new("Objekte").heading());
+        // A new selection brings the list and the options below it into view.
+        if std::mem::replace(&mut self.scrolled_to, self.selected) != self.selected && self.selected.is_some() {
+            heading.scroll_to_me(Some(egui::Align::TOP));
+        }
+        let mut clicked = None;
+        egui::Frame::new().stroke(ui.visuals().widgets.noninteractive.bg_stroke).corner_radius(6.0).inner_margin(2.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("objects").max_height(180.0).auto_shrink([false, true]).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                for (i, o) in self.label.objects.iter().enumerate().rev() {
+                    if object_row(ui, o, self.selected == Some(i)).clicked() {
+                        clicked = Some(i);
+                    }
+                }
+            });
+        });
+        if let Some(i) = clicked {
+            self.pick(i);
+            // The click happened right here; nothing to scroll to.
+            self.scrolled_to = self.selected;
+        }
+        let Some(at) = self.selected.filter(|i| *i < self.label.objects.len()) else {
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new("Objekt anklicken, um es zu ändern – auf dem Etikett oder hier in der Liste.").weak());
+            return;
+        };
+        let count = self.label.objects.len();
+        let size = egui::vec2(32.0, 26.0);
+        let mut action = None;
+        ui.horizontal(|ui| {
+            let tools = [
+                (Icon::Front, "Nach vorn: über alle anderen legen", at + 1 < count, ObjectAction::Front),
+                (Icon::Back, "Nach hinten: unter alle anderen legen", at > 0, ObjectAction::Back),
+                (Icon::Copy, "Duplizieren (⌘D)", true, ObjectAction::Duplicate),
+                (Icon::Trash, "Löschen (Entf) – das letzte Objekt bleibt", count > 1, ObjectAction::Delete),
+            ];
+            for (icon, tip, enabled, what) in tools {
+                if tool_button(ui, size, icon, "", enabled).on_hover_text(tip).clicked() && enabled {
+                    action = Some(what);
+                }
+            }
+        });
+        if let Some(action) = action {
+            self.object_action(action);
+        }
+    }
+
+    /// The options of the selected object, most used first; position and size last and folded away.
+    fn properties(&mut self, ui: &mut egui::Ui) {
+        let canvas = self.renderer.canvas_pt(&self.label).unwrap_or((200.0, 70.0));
+        // The problem of a code is judged on what it will print, placeholders filled.
+        let code_problem = self.selected.and_then(|i| {
+            let shown = self.label.filled(&self.values, &today());
+            let o = shown.objects.get(i)?;
+            match &o.kind {
+                Kind::Code { data, symbology } => code::problem(data, *symbology, o.w, o.h),
+                _ => None,
+            }
+        });
+        let fields_empty = self.label.fields().is_empty();
+        let newline = KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter);
+        let enter = ui.input(|i| i.modifiers.is_none() && i.events.iter().any(|e| matches!(e, egui::Event::Key { key: Key::Enter, pressed: true, repeat: false, .. })));
+        let mut print = false;
+        let Some(o) = self.selected.and_then(|i| self.label.objects.get_mut(i)) else { return };
+        ui.add_space(4.0);
+        match &mut o.kind {
+            Kind::Text { text, font, bold, italic, size, auto_fit, align, invert, underline, valign, line_spacing, spacing } => {
+                group(ui, "Inhalt");
+                let id = egui::Id::new(LABEL_TEXT);
+                let r = ui.add(egui::TextEdit::multiline(text).id(id).desired_rows(3).desired_width(f32::INFINITY).return_key(newline));
+                if self.focus_text && fields_empty {
+                    r.request_focus();
+                    // Select all, so typing replaces the template's text.
+                    let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+                    let end = egui::text::CCursor::new(text.chars().count());
+                    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), end)));
+                    state.store(ui.ctx(), id);
+                    self.focus_text = false;
+                }
+                print |= enter && r.has_focus();
+                ui.horizontal(|ui| {
+                    ui.menu_button("Feld einfügen", |ui| {
+                        for (name, placeholder) in FIELDS {
+                            if ui.button(name).clicked() {
+                                text.push_str(placeholder);
+                                ui.close();
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text("Platzhalter wie {datum} werden beim Drucken zum heutigen Datum usw.");
+                    ui.label(egui::RichText::new("Shift+Enter: neue Zeile").small().weak());
+                });
+
+                group(ui, "Schrift");
+                grid(ui, "font", |ui| {
+                    ui.label("Schriftart");
+                    egui::ComboBox::from_id_salt("font").width(ui.available_width() - 8.0).selected_text(font.clone()).show_ui(ui, |ui| {
+                        for family in &self.families {
+                            ui.selectable_value(font, family.clone(), family);
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Größe");
+                    ui.horizontal(|ui| {
+                        ui.add_enabled(!*auto_fit, egui::DragValue::new(size).range(4.0..=400.0).suffix(" pt"));
+                        ui.checkbox(auto_fit, "Automatisch").on_hover_text("Die Schrift füllt das Feld so groß wie möglich.");
+                    });
+                    ui.end_row();
+                    ui.label("Auszeichnung");
+                    let styles = [(Icon::Bold, "Fett"), (Icon::Italic, "Kursiv"), (Icon::Underline, "Unterstrichen")];
+                    if let Some(i) = segments(ui, 3.0 * 36.0, &styles, |i| [*bold, *italic, *underline][i]) {
+                        let flag = [&mut *bold, &mut *italic, &mut *underline].into_iter().nth(i);
+                        if let Some(flag) = flag {
+                            *flag = !*flag;
+                        }
+                    }
+                    ui.end_row();
+                });
+
+                group(ui, "Ausrichtung");
+                grid(ui, "align", |ui| {
+                    ui.label("Waagerecht");
+                    let items = [(Icon::Horiz(0), "Linksbündig"), (Icon::Horiz(1), "Zentriert"), (Icon::Horiz(2), "Rechtsbündig")];
+                    if let Some(i) = segments(ui, 3.0 * 44.0, &items, |i| *align == [Align::Left, Align::Center, Align::Right][i]) {
+                        *align = [Align::Left, Align::Center, Align::Right][i];
+                    }
+                    ui.end_row();
+                    ui.label("Senkrecht");
+                    let items = [(Icon::Vert(0), "Oben"), (Icon::Vert(1), "Mittig"), (Icon::Vert(2), "Unten")];
+                    if let Some(i) = segments(ui, 3.0 * 44.0, &items, |i| *valign == [VAlign::Top, VAlign::Middle, VAlign::Bottom][i]) {
+                        *valign = [VAlign::Top, VAlign::Middle, VAlign::Bottom][i];
+                    }
+                    ui.end_row();
+                });
+
+                group(ui, "Stil");
+                ui.checkbox(invert, "Weiß auf Schwarz");
+
+                ui.add_space(4.0);
+                egui::CollapsingHeader::new(egui::RichText::new("Abstände").size(12.5).strong().color(ui.visuals().weak_text_color())).id_salt("spacing").default_open(false).show(ui, |ui| {
+                    grid(ui, "spacing", |ui| {
+                        ui.label("Zeilenabstand");
+                        ui.add(egui::DragValue::new(line_spacing).range(0.7..=2.0).speed(0.01).fixed_decimals(2));
+                        ui.end_row();
+                        ui.label("Zeichenabstand");
+                        ui.add(egui::DragValue::new(spacing).range(-1.0..=10.0).speed(0.05).fixed_decimals(1).suffix(" pt"));
+                        ui.end_row();
+                    });
+                });
+            }
+            Kind::Rect { stroke, radius, style, fill, shape } => {
+                group(ui, "Form");
+                let items = [(Icon::Word("Rechteck"), "Rechteck"), (Icon::Word("Ellipse"), "Ellipse")];
+                if let Some(i) = segments(ui, ui.available_width(), &items, |i| *shape == [Shape::Rect, Shape::Ellipse][i]) {
+                    *shape = [Shape::Rect, Shape::Ellipse][i];
+                }
+                group(ui, "Linie");
+                stroke_grid(ui, stroke, style);
+                if *shape == Shape::Rect {
+                    group(ui, "Ecken");
+                    grid(ui, "corners", |ui| {
+                        ui.label("Radius");
+                        ui.horizontal(|ui| {
+                            mm_field(ui, radius, 0.0..=20.0);
+                            for (name, mm) in [("Eckig", 0.0), ("Rund", 2.0)] {
+                                if ui.small_button(name).clicked() {
+                                    *radius = edit::to_pt(mm);
+                                }
+                            }
+                        });
+                        ui.end_row();
+                    });
+                }
+                group(ui, "Füllung");
+                ui.checkbox(fill, "Gefüllt (schwarz)");
+            }
+            Kind::Line { stroke, style } => {
+                group(ui, "Linie");
+                stroke_grid(ui, stroke, style);
+            }
+            Kind::Code { data, symbology } => {
+                group(ui, "Inhalt");
+                let field = if *symbology == Symbology::Qr { egui::TextEdit::multiline(data).desired_rows(3) } else { egui::TextEdit::singleline(data) };
+                ui.add(field.id(egui::Id::new(CODE_DATA)).desired_width(f32::INFINITY));
+                if let Some(problem) = &code_problem {
+                    ui.label(egui::RichText::new(problem).color(RED));
+                }
+                group(ui, "Code");
+                grid(ui, "code", |ui| {
+                    ui.label("Art");
+                    egui::ComboBox::from_id_salt("symbology").width(ui.available_width() - 8.0).selected_text(symbology_name(*symbology)).show_ui(ui, |ui| {
+                        for s in [Symbology::Qr, Symbology::Code128, Symbology::Ean13] {
+                            ui.selectable_value(symbology, s, symbology_name(s));
+                        }
+                    });
+                    ui.end_row();
+                });
+            }
+            Kind::Image { mode, invert, .. } => {
+                group(ui, "Bild");
+                grid(ui, "image", |ui| {
+                    ui.label("Modus");
+                    let name = |m: ImageMode| match m {
+                        ImageMode::Auto => "Automatisch",
+                        ImageMode::Line => "Strichzeichnung",
+                        ImageMode::Photo => "Foto",
+                    };
+                    egui::ComboBox::from_id_salt("imagemode").width(ui.available_width() - 8.0).selected_text(name(*mode)).show_ui(ui, |ui| {
+                        for m in [ImageMode::Auto, ImageMode::Line, ImageMode::Photo] {
+                            ui.selectable_value(mode, m, name(m));
+                        }
+                    });
+                    ui.end_row();
+                });
+                ui.checkbox(invert, "Invertieren");
+            }
+            Kind::Symbol { .. } => {
+                ui.label(egui::RichText::new("Ein Symbol hat keine eigenen Optionen. Größe und Lage stehen unter „Position & Größe“.").weak());
+            }
+        }
+
+        ui.add_space(8.0);
+        egui::CollapsingHeader::new(egui::RichText::new("Position & Größe").size(12.5).strong().color(ui.visuals().weak_text_color())).id_salt("geometry").default_open(false).show(ui, |ui| {
+            egui::Grid::new("geometry").num_columns(4).spacing([8.0, 6.0]).show(ui, |ui| {
+                ui.label("X");
+                mm_field(ui, &mut o.x, f32::NEG_INFINITY..=f32::INFINITY);
+                ui.label("Y");
+                mm_field(ui, &mut o.y, f32::NEG_INFINITY..=f32::INFINITY);
+                ui.end_row();
+                ui.label("Breite");
+                mm_field(ui, &mut o.w, 2.0..=2800.0);
+                ui.label("Höhe");
+                mm_field(ui, &mut o.h, 2.0..=2800.0);
+                ui.end_row();
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let width = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
+                for (text, horizontal) in [("Waagerecht mittig", true), ("Senkrecht mittig", false)] {
+                    if ui.add_sized([width, 22.0], egui::Button::new(text)).clicked() {
+                        let shift = edit::center_shift(edit::visual(o), canvas, horizontal);
+                        if horizontal { o.x += shift } else { o.y += shift }
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            ui.label("Drehung");
+            rotation_row(ui, &mut o.rotation);
+        });
+        if print {
+            self.request_print(ui.ctx());
+        }
+    }
+
+    /// The window behind the gear: where suggestions come from.
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        if !self.settings_open {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Einstellungen").open(&mut open).collapsible(false).resizable(false).default_width(380.0).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).show(ctx, |ui| self.settings_body(ui));
+        self.settings_open = open;
+    }
+
+    fn settings_body(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("Vorschläge").heading());
+        let weak = |ui: &mut egui::Ui, text: &str| {
+            ui.label(egui::RichText::new(text).weak());
+        };
+        weak(ui, "Layouts und Vorlagen kommen immer. Dazu kannst du zwei Helfer einschalten, einzeln oder beide – jeder liefert eigene Kacheln.");
+        let mut changed = false;
+        if crate::apple::installed() {
+            ui.add_space(4.0);
+            let mut on = !self.settings.apple_off;
+            changed |= ui.checkbox(&mut on, "Apple Intelligence").changed();
+            self.settings.apple_off = !on;
+            weak(ui, "Läuft auf diesem Mac, nichts verlässt das Gerät. Erkennt Titel, Zusatz und Symbol.");
+        }
+        ui.add_space(4.0);
+        let mut on = !self.settings.ai_off;
+        changed |= ui.checkbox(&mut on, "KI-Dienst").changed();
+        self.settings.ai_off = !on;
+        weak(ui, "Ein Sprachmodell über das Netz. Entwirft eigene Layouts und führt „Ändern lassen“ aus.");
+        if on {
+            ui.indent("ai", |ui| {
+                ui.label("Adresse (OpenAI-kompatibel)");
+                ui.add(egui::TextEdit::singleline(&mut self.settings.ai_base_url).hint_text("http://localhost:11434/v1").desired_width(f32::INFINITY));
+                ui.label("Modell");
+                ui.add(egui::TextEdit::singleline(&mut self.settings.ai_model).desired_width(f32::INFINITY));
+                ui.label("Schlüssel (leer = unverändert)");
+                ui.add(egui::TextEdit::singleline(&mut self.ai_key).password(true).desired_width(f32::INFINITY));
+                if ui.button("Sichern").clicked() {
+                    let mut result = self.settings.save();
+                    if result.is_ok() && !self.ai_key.is_empty() {
+                        result = settings::set_api_key(&self.ai_key);
+                        self.ai_key.clear();
+                    }
+                    if self.report(result).is_some() {
+                        self.ai_down = false;
+                        self.ok("KI-Dienst gesichert");
+                    }
+                }
+                if !self.ai_ready() {
+                    ui.label(egui::RichText::new("Noch nicht eingerichtet: Adresse und Modell fehlen.").color(RED));
+                }
+                ui.add_space(4.0);
+                ui.label("Wann fragen?");
+                changed |= ui.radio_value(&mut self.settings.ai_manual, false, "Beim Tippen, nach kurzer Pause").changed();
+                changed |= ui.radio_value(&mut self.settings.ai_manual, true, "Nur auf den Knopf „KI fragen“").changed();
+            });
+        }
+        if changed {
+            let result = self.settings.save();
+            self.report(result);
+        }
+    }
+
+    /// Printer state, and the gear that opens the settings window.
+    fn printer_line(&mut self, ui: &mut egui::Ui) {
         let (color, text) = match self.printer_ok {
             Some(true) => (GREEN, "Drucker verbunden"),
             Some(false) => (RED, "Drucker nicht verbunden"),
@@ -2083,6 +2551,11 @@ impl App {
             let (dot, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
             ui.painter().circle_filled(dot.center(), 5.0, color);
             ui.label(text);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if tool_button(ui, egui::vec2(30.0, 24.0), Icon::Gear, "", true).on_hover_text("Einstellungen (⌘,)").clicked() {
+                    self.settings_open = true;
+                }
+            });
         });
         if self.printer_ok == Some(false) {
             ui.small("QL-700 einschalten und per USB anschließen.");
@@ -2295,11 +2768,15 @@ impl App {
         self.format_section(ui);
 
         ui.separator();
-        egui::CollapsingHeader::new("Anpassen").show(ui, |ui| self.adjust(ui));
+        self.insert_section(ui);
 
         ui.separator();
-        ui.label("Vorlage");
-        ui.add(egui::TextEdit::singleline(&mut self.name).hint_text("Name"));
+        self.objects_section(ui);
+        self.properties(ui);
+
+        ui.separator();
+        ui.label(egui::RichText::new("Vorlage").heading());
+        ui.add(egui::TextEdit::singleline(&mut self.name).hint_text("Name").desired_width(f32::INFINITY));
         ui.horizontal(|ui| {
             if ui.button("Speichern  ⌘S").clicked() {
                 self.save();
@@ -2319,59 +2796,7 @@ impl App {
                 }
             }
         });
-
-        ui.separator();
-        ui.collapsing("Vorschläge", |ui| {
-            let weak = |ui: &mut egui::Ui, text: &str| {
-                ui.label(egui::RichText::new(text).weak());
-            };
-            weak(ui, "Layouts und Vorlagen kommen immer. Dazu kannst du zwei Helfer einschalten, einzeln oder beide – jeder liefert eigene Kacheln.");
-            let mut changed = false;
-            if crate::apple::installed() {
-                ui.add_space(4.0);
-                let mut on = !self.settings.apple_off;
-                changed |= ui.checkbox(&mut on, "Apple Intelligence").changed();
-                self.settings.apple_off = !on;
-                weak(ui, "Läuft auf diesem Mac, nichts verlässt das Gerät. Erkennt Titel, Zusatz und Symbol.");
-            }
-            ui.add_space(4.0);
-            let mut on = !self.settings.ai_off;
-            changed |= ui.checkbox(&mut on, "KI-Dienst").changed();
-            self.settings.ai_off = !on;
-            weak(ui, "Ein Sprachmodell über das Netz. Entwirft eigene Layouts und führt „Ändern lassen“ aus.");
-            if on {
-                ui.indent("ai", |ui| {
-                    ui.label("Adresse (OpenAI-kompatibel)");
-                    ui.add(egui::TextEdit::singleline(&mut self.settings.ai_base_url).hint_text("http://localhost:11434/v1"));
-                    ui.label("Modell");
-                    ui.text_edit_singleline(&mut self.settings.ai_model);
-                    ui.label("Schlüssel (leer = unverändert)");
-                    ui.add(egui::TextEdit::singleline(&mut self.ai_key).password(true));
-                    if ui.button("Sichern").clicked() {
-                        let mut result = self.settings.save();
-                        if result.is_ok() && !self.ai_key.is_empty() {
-                            result = settings::set_api_key(&self.ai_key);
-                            self.ai_key.clear();
-                        }
-                        if self.report(result).is_some() {
-                            self.ai_down = false;
-                            self.ok("KI-Dienst gesichert");
-                        }
-                    }
-                    if !self.ai_ready() {
-                        ui.label(egui::RichText::new("Noch nicht eingerichtet: Adresse und Modell fehlen.").color(RED));
-                    }
-                    ui.add_space(4.0);
-                    ui.label("Wann fragen?");
-                    changed |= ui.radio_value(&mut self.settings.ai_manual, false, "Beim Tippen, nach kurzer Pause").changed();
-                    changed |= ui.radio_value(&mut self.settings.ai_manual, true, "Nur auf den Knopf „KI fragen“").changed();
-                });
-            }
-            if changed {
-                let result = self.settings.save();
-                self.report(result);
-            }
-        });
+        ui.add_space(8.0);
     }
 
     /// Up and down step through the tiles in reading order while the input line has focus;
@@ -2412,6 +2837,9 @@ impl App {
                 commands.push(command);
             }
         }
+        if self.selected.is_some() && !ui.ctx().text_edit_focused() && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.selected = None;
+        }
         commands.extend(self.menu.iter().flat_map(|rx| rx.try_iter()));
         for command in commands {
             self.run_command(ui.ctx(), command);
@@ -2435,6 +2863,7 @@ impl App {
                 self.focus_search = command == Command::Find;
             }
             Command::History => self.tab = Tab::History,
+            Command::Settings => self.settings_open = true,
             Command::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
         }
     }
@@ -2487,6 +2916,14 @@ impl App {
                 ui.spinner();
             }
         });
+        if !self.settings.ai_off && !self.ai_ready() {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("KI-Dienst ist eingeschaltet, aber noch nicht eingerichtet.").small().weak());
+                if ui.small_button("Einstellungen …").clicked() {
+                    self.settings_open = true;
+                }
+            });
+        }
         if self.pinned() && !self.typed().trim().is_empty() {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("Entwurf angepasst – die Eingabe oben ändert ihn nicht mehr.").color(ui.visuals().hyperlink_color));
@@ -2780,7 +3217,8 @@ impl App {
         }
     }
 
-    /// Text of the selected object, or the placeholder fields of the template.
+    /// The placeholder fields of the template, and the lines of a series while nothing is
+    /// selected; the text of a selected object is edited in the inspector.
     fn editor(&mut self, ui: &mut egui::Ui) {
         // Enter prints; Shift+Enter is a new line.
         let newline = KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter);
@@ -2800,7 +3238,7 @@ impl App {
             }
             print |= enter && r.has_focus();
         }
-        let target = self.shown_text();
+        let target = self.shown_text().filter(|_| self.selected.is_none());
         if target.is_none() && fields.is_empty() {
             self.focus_text = false;
         }
@@ -2857,10 +3295,12 @@ impl eframe::App for App {
             self.open_file(&file);
         }
         self.shortcuts(ui);
+        self.settings_window(ui.ctx());
 
         egui::Panel::left("templates").default_size(200.0).show(ui, |ui| self.side_panel(ui));
-        egui::Panel::right("properties").default_size(300.0).show(ui, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| self.properties_panel(ui));
+        egui::Panel::right("properties").default_size(PANEL_WIDTH).show(ui, |ui| {
+            // The margin keeps the content clear of the floating scroll bar.
+            egui::ScrollArea::vertical().show(ui, |ui| egui::Frame::new().inner_margin(egui::Margin { right: 8, ..Default::default() }).show(ui, |ui| self.properties_panel(ui)));
         });
         egui::Panel::bottom("status").exact_size(STATUS_HEIGHT).resizable(false).show(ui, |ui| self.status_strip(ui));
         egui::CentralPanel::default().show(ui, |ui| {
@@ -2977,7 +3417,7 @@ mod tests {
         app.selected = Some(0);
         let ctx = egui::Context::default();
         let none = Modifiers::NONE;
-        let run = |app: &mut App, modifiers, events| frame(&ctx, modifiers, events, |ui| app.editor(ui));
+        let run = |app: &mut App, modifiers, events| frame(&ctx, modifiers, events, |ui| app.properties(ui));
         run(&mut app, none, vec![]);
         run(&mut app, none, vec![egui::Event::Text("Apfelmus".into())]);
         assert_eq!(text_of(&app.label), "Apfelmus");
@@ -3719,7 +4159,7 @@ mod tests {
         let run = |app: &mut App, modifiers, events| {
             frame(&ctx, modifiers, events, |ui| {
                 app.shortcuts(ui);
-                app.editor(ui);
+                app.properties(ui);
                 app.track(false, Instant::now());
             })
         };
@@ -3817,7 +4257,7 @@ mod tests {
         let key = |app: &mut App, modifiers, events| {
             frame(&ctx, modifiers, events, |ui| {
                 app.canvas(ui);
-                app.editor(ui);
+                app.properties(ui);
             })
         };
         app.focus_text = true;
@@ -3847,6 +4287,91 @@ mod tests {
         assert_eq!(app.selected, Some(0));
         key(&mut app, none, vec![press(Key::Delete, true, none)]);
         assert_eq!(app.label.objects.len(), 2);
+    }
+
+    /// Click the middle of `area` the way a mouse does, one event per frame.
+    fn click_at(ctx: &egui::Context, at: egui::Pos2, mut body: impl FnMut(&mut egui::Ui)) {
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        for events in [vec![egui::Event::PointerMoved(at)], vec![button(true)], vec![button(false)]] {
+            frame(ctx, Modifiers::NONE, events, &mut body);
+        }
+    }
+
+    #[test]
+    fn the_settings_command_opens_the_window() {
+        let mut app = app("settings");
+        let ctx = egui::Context::default();
+        assert!(!app.settings_open);
+        app.run_command(&ctx, Command::Settings);
+        assert!(app.settings_open);
+        frame(&ctx, Modifiers::NONE, vec![], |ui| app.settings_window(ui.ctx()));
+        assert!(app.settings_open, "showing the window keeps it open");
+    }
+
+    #[test]
+    fn the_object_list_selects_and_a_second_click_deselects() {
+        let mut app = app("object-list");
+        two_objects(&mut app);
+        app.selected = None;
+        app.pick(0);
+        assert_eq!(app.selected, Some(0));
+        app.pick(1);
+        assert_eq!(app.selected, Some(1));
+        app.pick(1);
+        assert_eq!(app.selected, None);
+        // A click on a row reports as a click.
+        let ctx = egui::Context::default();
+        let o = app.label.objects[0].clone();
+        let mut at = egui::Pos2::ZERO;
+        let mut clicked = false;
+        frame(&ctx, Modifiers::NONE, vec![], |ui| at = ui.cursor().min);
+        click_at(&ctx, at + egui::vec2(40.0, 10.0), |ui| clicked |= object_row(ui, &o, false).clicked());
+        assert!(clicked);
+        // Esc deselects, but not while a text field has the focus.
+        app.selected = Some(1);
+        frame(&ctx, Modifiers::NONE, vec![press(Key::Escape, true, Modifiers::NONE)], |ui| app.shortcuts(ui));
+        assert_eq!(app.selected, None);
+        frame(&ctx, Modifiers::NONE, vec![], |ui| {
+            app.objects_section(ui);
+            app.properties(ui);
+        });
+    }
+
+    #[test]
+    fn the_object_buttons_reorder_duplicate_and_delete() {
+        let mut app = app("object-tools");
+        two_objects(&mut app);
+        let (first, second) = (app.label.objects[0].clone(), app.label.objects[1].clone());
+        app.selected = Some(0);
+        app.object_action(ObjectAction::Front);
+        assert_eq!((app.label.objects[1].clone(), app.selected), (first.clone(), Some(1)));
+        app.object_action(ObjectAction::Back);
+        assert_eq!((app.label.objects[0].clone(), app.selected), (first.clone(), Some(0)));
+        app.object_action(ObjectAction::Duplicate);
+        assert_eq!((app.label.objects.len(), app.selected), (3, Some(2)));
+        app.object_action(ObjectAction::Delete);
+        app.object_action(ObjectAction::Delete);
+        assert_eq!(app.label.objects.len(), 1);
+        app.object_action(ObjectAction::Delete);
+        assert_eq!(app.label.objects.len(), 1, "the last object stays");
+        assert_eq!(app.label.objects[0], first);
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn rotation_buttons_set_the_angle() {
+        let ctx = egui::Context::default();
+        let mut rotation = 0.0;
+        let (mut at, mut width) = (egui::Pos2::ZERO, 0.0);
+        frame(&ctx, Modifiers::NONE, vec![], |ui| {
+            at = ui.cursor().min;
+            width = ui.available_width();
+            rotation_row(ui, &mut rotation);
+        });
+        for (cell, degrees) in [(3, 270.0), (1, 90.0), (2, 180.0), (0, 0.0)] {
+            click_at(&ctx, at + egui::vec2(width * (cell as f32 + 0.5) / 4.0, 13.0), |ui| rotation_row(ui, &mut rotation));
+            assert_eq!(rotation, degrees);
+        }
     }
 
     fn event_modifiers(event: &egui::Event) -> Modifiers {

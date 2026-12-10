@@ -20,6 +20,7 @@ pub enum Command {
     Templates,
     History,
     Find,
+    Settings,
     Quit,
 }
 
@@ -35,6 +36,7 @@ const ITEMS: &[(Command, &str, &str, Option<(Modifiers, Code)>)] = &[
     (Command::Templates, "templates", "Vorlagen", Some((Modifiers::META, Code::Digit1))),
     (Command::History, "history", "Verlauf", Some((Modifiers::META, Code::Digit2))),
     (Command::Find, "find", "Suchen", Some((Modifiers::META, Code::KeyF))),
+    (Command::Settings, "settings", "Einstellungen…", Some((Modifiers::META, Code::Comma))),
     (Command::Quit, "quit", "Beenden", Some((Modifiers::META, Code::KeyQ))),
 ];
 
@@ -56,6 +58,8 @@ pub fn install(wake: impl Fn() + Send + Sync + 'static) -> anyhow::Result<mpsc::
         true,
         &[
             &PredefinedMenuItem::about(Some("Über OpenLabelr"), None),
+            &sep(),
+            &item(Command::Settings),
             &sep(),
             &PredefinedMenuItem::hide(Some("OpenLabelr ausblenden")),
             &PredefinedMenuItem::hide_others(Some("Andere ausblenden")),
