@@ -15,6 +15,8 @@ pub struct Settings {
     pub ai_manual: bool,
     /// Switch off the on-device suggestions.
     pub apple_off: bool,
+    /// Keep the endpoint's settings but do not ask it.
+    pub ai_off: bool,
 }
 
 fn path() -> PathBuf {

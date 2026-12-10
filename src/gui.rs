@@ -810,7 +810,7 @@ impl App {
     }
 
     fn ai_ready(&self) -> bool {
-        !self.settings.ai_base_url.is_empty() && !self.settings.ai_model.is_empty()
+        !self.settings.ai_off && !self.settings.ai_base_url.is_empty() && !self.settings.ai_model.is_empty()
     }
 
     fn ask_ai(&mut self, ctx: &egui::Context) {
@@ -1818,33 +1818,55 @@ impl App {
         });
 
         ui.separator();
-        ui.collapsing("KI-Einstellungen", |ui| {
+        ui.collapsing("Vorschläge", |ui| {
+            let weak = |ui: &mut egui::Ui, text: &str| {
+                ui.label(egui::RichText::new(text).weak());
+            };
+            weak(ui, "Layouts und Vorlagen kommen immer. Dazu kannst du zwei Helfer einschalten, einzeln oder beide – jeder liefert eigene Kacheln.");
+            let mut changed = false;
             if crate::apple::installed() {
+                ui.add_space(4.0);
                 let mut on = !self.settings.apple_off;
-                if ui.checkbox(&mut on, "Apple Intelligence (auf diesem Mac)").changed() {
-                    self.settings.apple_off = !on;
-                    let result = self.settings.save();
-                    self.report(result);
-                }
+                changed |= ui.checkbox(&mut on, "Apple Intelligence").changed();
+                self.settings.apple_off = !on;
+                weak(ui, "Läuft auf diesem Mac, nichts verlässt das Gerät. Erkennt Titel, Zusatz und Symbol.");
             }
-            ui.label("Basis-URL (OpenAI-kompatibel)");
-            ui.add(egui::TextEdit::singleline(&mut self.settings.ai_base_url).hint_text("http://localhost:11434/v1"));
-            ui.label("Modell");
-            ui.text_edit_singleline(&mut self.settings.ai_model);
-            ui.label("API-Schlüssel (leer = unverändert)");
-            ui.add(egui::TextEdit::singleline(&mut self.ai_key).password(true));
-            let mut automatic = !self.settings.ai_manual;
-            ui.checkbox(&mut automatic, "Schon beim Tippen vorschlagen");
-            self.settings.ai_manual = !automatic;
-            if ui.button("Sichern").clicked() {
-                let mut result = self.settings.save();
-                if result.is_ok() && !self.ai_key.is_empty() {
-                    result = settings::set_api_key(&self.ai_key);
-                    self.ai_key.clear();
-                }
-                if self.report(result).is_some() {
-                    self.ok("KI-Einstellungen gesichert");
-                }
+            ui.add_space(4.0);
+            let mut on = !self.settings.ai_off;
+            changed |= ui.checkbox(&mut on, "KI-Dienst").changed();
+            self.settings.ai_off = !on;
+            weak(ui, "Ein Sprachmodell über das Netz. Entwirft eigene Layouts und führt „Ändern lassen“ aus.");
+            if on {
+                ui.indent("ai", |ui| {
+                    ui.label("Adresse (OpenAI-kompatibel)");
+                    ui.add(egui::TextEdit::singleline(&mut self.settings.ai_base_url).hint_text("http://localhost:11434/v1"));
+                    ui.label("Modell");
+                    ui.text_edit_singleline(&mut self.settings.ai_model);
+                    ui.label("Schlüssel (leer = unverändert)");
+                    ui.add(egui::TextEdit::singleline(&mut self.ai_key).password(true));
+                    if ui.button("Sichern").clicked() {
+                        let mut result = self.settings.save();
+                        if result.is_ok() && !self.ai_key.is_empty() {
+                            result = settings::set_api_key(&self.ai_key);
+                            self.ai_key.clear();
+                        }
+                        if self.report(result).is_some() {
+                            self.ai_down = false;
+                            self.ok("KI-Dienst gesichert");
+                        }
+                    }
+                    if !self.ai_ready() {
+                        ui.label(egui::RichText::new("Noch nicht eingerichtet: Adresse und Modell fehlen.").color(RED));
+                    }
+                    ui.add_space(4.0);
+                    ui.label("Wann fragen?");
+                    changed |= ui.radio_value(&mut self.settings.ai_manual, false, "Beim Tippen, nach kurzer Pause").changed();
+                    changed |= ui.radio_value(&mut self.settings.ai_manual, true, "Nur auf den Knopf „KI fragen“").changed();
+                });
+            }
+            if changed {
+                let result = self.settings.save();
+                self.report(result);
             }
         });
     }
