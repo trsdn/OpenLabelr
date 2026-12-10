@@ -1,16 +1,19 @@
 //! One renderer for preview, PNG export and print. The result is 1 bit
 //! (black or white), exactly what the thermal head will do.
 
-use crate::model::{media, Align, Kind, Label, Object, Orientation, PX_PER_PT};
+use crate::model::{media, Align, Kind, Label, LineStyle, Object, Orientation, PX_PER_PT};
 use cosmic_text::{Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, Style, SwashCache, Weight, Wrap};
 use std::path::{Path, PathBuf};
-use tiny_skia::{Paint, PathBuilder, Pixmap, PixmapPaint, PremultipliedColorU8, Stroke, Transform};
+use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, PixmapPaint, PremultipliedColorU8, Rect, Stroke, Transform};
 
 const BROTHER_FONTS: &str =
     "/Applications/P-touch Editor.app/Contents/Frameworks/BRLBXWrapperMac.framework/Versions/A/Resources/fonts.bundle";
 /// Auto-sized text on endless tape stops here, or a short word gets very long.
 const MAX_TAPE_FONT: f32 = 64.0;
 const LINE_HEIGHT: f32 = 1.18;
+/// Corner radius and inner margins (sides, top and bottom) of inverted text boxes, in points.
+const INVERT_RADIUS: f32 = 3.0;
+const INVERT_PAD: (f32, f32) = (5.0, 3.0);
 
 /// Black/white bitmap, row by row, 0 = black, 255 = white.
 pub struct Bitmap {
@@ -141,15 +144,16 @@ impl Renderer {
         let mut end = 0.0f32;
         for o in &label.objects {
             let needed = match (&o.kind, label.orientation) {
-                (Kind::Text { text, font, bold, italic, size, auto_fit, .. }, Orientation::Landscape) => {
+                (Kind::Text { text, font, bold, italic, size, auto_fit, invert, .. }, Orientation::Landscape) => {
                     let spec = TextSpec { text, font, bold: *bold, italic: *italic };
+                    let (padx, pady) = if *invert { INVERT_PAD } else { (0.0, 0.0) };
                     let size = if *auto_fit {
                         let (_, th) = self.measure(&spec, 100.0);
-                        if th > 0.0 { (100.0 * o.h.min(cross) / th).min(MAX_TAPE_FONT) } else { 24.0 }
+                        if th > 0.0 { (100.0 * (o.h.min(cross) - 2.0 * pady) / th).min(MAX_TAPE_FONT) } else { 24.0 }
                     } else {
                         *size
                     };
-                    o.x + self.measure(&spec, size).0 + 6.0
+                    o.x + self.measure(&spec, size).0 + 6.0 + 2.0 * padx
                 }
                 (_, Orientation::Landscape) => o.x + o.w,
                 (_, Orientation::Portrait) => o.y + o.h,
@@ -205,10 +209,22 @@ impl Renderer {
         let (w, h) = (((o.w * PX_PER_PT).round() as u32).max(1), ((o.h * PX_PER_PT).round() as u32).max(1));
         let mut layer = Pixmap::new(w, h).ok_or_else(|| anyhow::anyhow!("Objekt zu groß"))?;
         match &o.kind {
-            Kind::Text { text, font, bold, italic, size, auto_fit, align } => {
+            Kind::Text { text, font, bold, italic, size, auto_fit, align, invert, underline } => {
                 let spec = TextSpec { text, font, bold: *bold, italic: *italic };
-                let px = if *auto_fit { self.fit(&spec, w as f32, h as f32) } else { size * PX_PER_PT };
-                self.draw_text(&mut layer, &spec, px, *align);
+                if *invert {
+                    let padx = (INVERT_PAD.0 * PX_PER_PT).min(w as f32 / 6.0).round() as u32;
+                    let pady = (INVERT_PAD.1 * PX_PER_PT).min(h as f32 / 6.0).round() as u32;
+                    fill_rounded(&mut layer, INVERT_RADIUS * PX_PER_PT);
+                    let (iw, ih) = (w.saturating_sub(2 * padx).max(1), h.saturating_sub(2 * pady).max(1));
+                    if let Some(mut inner) = Pixmap::new(iw, ih) {
+                        let px = if *auto_fit { self.fit(&spec, iw as f32, ih as f32) } else { size * PX_PER_PT };
+                        self.draw_text(&mut inner, &spec, px, *align, false, *underline);
+                        layer.draw_pixmap(padx as i32, pady as i32, inner.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+                    }
+                } else {
+                    let px = if *auto_fit { self.fit(&spec, w as f32, h as f32) } else { size * PX_PER_PT };
+                    self.draw_text(&mut layer, &spec, px, *align, true, *underline);
+                }
             }
             Kind::Symbol { font, code } => {
                 let ch = char::from_u32(*code).unwrap_or('?').to_string();
@@ -216,12 +232,19 @@ impl Renderer {
                 if self.has_font(font) {
                     let spec = TextSpec { text: &ch, font, bold: false, italic: false };
                     let px = self.fit(&spec, w as f32, h as f32);
-                    self.draw_text(&mut layer, &spec, px, Align::Center);
+                    self.draw_text(&mut layer, &spec, px, Align::Center, true, false);
                 } else {
-                    stroke_rect(&mut layer, 2.0 * PX_PER_PT, 0.0);
+                    stroke_rect(&mut layer, 2.0 * PX_PER_PT, 0.0, LineStyle::Solid);
                 }
             }
-            Kind::Rect { stroke, radius } => stroke_rect(&mut layer, stroke * PX_PER_PT, radius * PX_PER_PT),
+            Kind::Rect { stroke, radius, style, fill } => {
+                if *fill {
+                    fill_rounded(&mut layer, radius * PX_PER_PT);
+                } else {
+                    stroke_rect(&mut layer, stroke * PX_PER_PT, radius * PX_PER_PT, *style);
+                }
+            }
+            Kind::Line { stroke, style } => draw_line(&mut layer, stroke * PX_PER_PT, *style),
             Kind::Image { file } => {
                 let path = self.image_path(file)?;
                 let img = image::open(&path).map_err(|e| anyhow::anyhow!("Bild {}: {e}", path.display()))?;
@@ -237,12 +260,13 @@ impl Renderer {
         Ok(self.image_dir.join(file))
     }
 
-    fn draw_text(&mut self, layer: &mut Pixmap, spec: &TextSpec, size: f32, align: Align) {
+    fn draw_text(&mut self, layer: &mut Pixmap, spec: &TextSpec, size: f32, align: Align, black: bool, underline: bool) {
         let buffer = self.layout(spec, size);
         let runs: Vec<_> = buffer.layout_runs().collect();
         let total = runs.iter().fold(0.0f32, |h, r| h.max(r.line_top + r.line_height));
         let (w, h) = (layer.width() as i32, layer.height() as i32);
         let top = ((h as f32 - total) / 2.0).round() as i32;
+        let ink = if black { PremultipliedColorU8::from_rgba(0, 0, 0, 255) } else { PremultipliedColorU8::from_rgba(255, 255, 255, 255) };
         for run in &runs {
             let left = match align {
                 Align::Left => 0.0,
@@ -257,11 +281,22 @@ impl Renderer {
                     let px = left + physical.x + x;
                     let py = top + run.line_y.round() as i32 + physical.y + y;
                     if color.a() >= 128 && px >= 0 && py >= 0 && px < w && py < h {
-                        if let Some(black) = PremultipliedColorU8::from_rgba(0, 0, 0, 255) {
-                            pixels[(py * w + px) as usize] = black;
+                        if let Some(ink) = ink {
+                            pixels[(py * w + px) as usize] = ink;
                         }
                     }
                 });
+            }
+            if underline && run.line_w > 0.0 {
+                let thick = (size * 0.07).round().max(1.0) as i32;
+                let y = top + run.line_y.round() as i32 + (size * 0.12).round() as i32;
+                for py in y.max(0)..(y + thick).min(h) {
+                    for px in left.max(0)..(left + run.line_w.round() as i32).min(w) {
+                        if let Some(ink) = ink {
+                            layer.pixels_mut()[(py * w + px) as usize] = ink;
+                        }
+                    }
+                }
             }
         }
     }
@@ -309,14 +344,18 @@ fn luma(r: u8, g: u8, b: u8) -> f32 {
     0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32
 }
 
-fn stroke_rect(layer: &mut Pixmap, stroke: f32, radius: f32) {
-    let (w, h) = (layer.width() as f32, layer.height() as f32);
-    let inset = stroke / 2.0;
-    let (l, t, r, b) = (inset, inset, w - inset, h - inset);
+fn black() -> Paint<'static> {
+    let mut paint = Paint::default();
+    paint.set_color(tiny_skia::Color::BLACK);
+    paint
+}
+
+/// Rounded rectangle path with its edges at `l, t, r, b`.
+fn rounded(l: f32, t: f32, r: f32, b: f32, rad: f32) -> Option<tiny_skia::Path> {
     if r <= l || b <= t {
-        return;
+        return None;
     }
-    let rad = radius.min((r - l) / 2.0).min((b - t) / 2.0).max(0.0);
+    let rad = rad.min((r - l) / 2.0).min((b - t) / 2.0).max(0.0);
     let mut pb = PathBuilder::new();
     pb.move_to(l + rad, t);
     pb.line_to(r - rad, t);
@@ -328,10 +367,162 @@ fn stroke_rect(layer: &mut Pixmap, stroke: f32, radius: f32) {
     pb.line_to(l, t + rad);
     pb.quad_to(l, t, l + rad, t);
     pb.close();
-    if let Some(path) = pb.finish() {
-        let mut paint = Paint::default();
-        paint.set_color(tiny_skia::Color::BLACK);
-        layer.stroke_path(&path, &paint, &Stroke { width: stroke, ..Stroke::default() }, Transform::identity(), None);
+    pb.finish()
+}
+
+fn fill_rounded(layer: &mut Pixmap, radius: f32) {
+    let (w, h) = (layer.width() as f32, layer.height() as f32);
+    if let Some(path) = rounded(0.0, 0.0, w, h, radius) {
+        layer.fill_path(&path, &black(), FillRule::Winding, Transform::identity(), None);
+    }
+}
+
+/// Solid black box with pixel-exact edges.
+fn fill_box(layer: &mut Pixmap, x0: f32, y0: f32, x1: f32, y1: f32) {
+    let (x0, y0, x1, y1) = (x0.round(), y0.round(), x1.round().max(x0.round() + 1.0), y1.round().max(y0.round() + 1.0));
+    if let Some(r) = Rect::from_ltrb(x0, y0, x1, y1) {
+        layer.fill_rect(r, &black(), Transform::identity(), None);
+    }
+}
+
+/// Dashes along `len` that start and end with a dash: (offset, length) pairs, dash 4×, gap 2× stroke.
+fn dashes(len: f32, stroke: f32) -> Vec<(f32, f32)> {
+    let (d, g) = (4.0 * stroke, 2.0 * stroke);
+    let n = ((len + g) / (d + g)).round().max(1.0);
+    let k = (len + g) / (n * (d + g));
+    (0..n as usize).map(|i| (i as f32 * (d + g) * k, d * k)).collect()
+}
+
+/// Round dots along polylines with gaps about one stroke wide, evenly spread per piece.
+/// `closed` pieces leave out their last point, which starts the next piece.
+fn dots(layer: &mut Pixmap, pieces: &[Vec<(f32, f32)>], stroke: f32, closed: bool) {
+    for piece in pieces {
+        let lens: Vec<f32> = piece.windows(2).map(|p| ((p[1].0 - p[0].0).powi(2) + (p[1].1 - p[0].1).powi(2)).sqrt()).collect();
+        let total: f32 = lens.iter().sum();
+        if total < 0.01 {
+            continue;
+        }
+        let n = (total / (2.0 * stroke)).round().max(1.0) as usize;
+        for i in 0..=n {
+            if closed && i == n {
+                break;
+            }
+            let mut at = total * i as f32 / n as f32;
+            for (seg, len) in lens.iter().enumerate() {
+                if at <= *len + 1e-3 || seg == lens.len() - 1 {
+                    let f = if *len > 0.0 { (at / len).min(1.0) } else { 0.0 };
+                    let (a, b) = (piece[seg], piece[seg + 1]);
+                    if let Some(c) = PathBuilder::from_circle(a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f, stroke / 2.0) {
+                        layer.fill_path(&c, &black(), FillRule::Winding, Transform::identity(), None);
+                    }
+                    break;
+                }
+                at -= len;
+            }
+        }
+    }
+}
+
+fn stroke_rect(layer: &mut Pixmap, stroke: f32, radius: f32, style: LineStyle) {
+    let (w, h) = (layer.width() as f32, layer.height() as f32);
+    let inset = stroke / 2.0;
+    let (l, t, r, b) = (inset, inset, w - inset, h - inset);
+    if r <= l || b <= t {
+        return;
+    }
+    let rad = radius.min((r - l) / 2.0).min((b - t) / 2.0).max(0.0);
+    let ring = |layer: &mut Pixmap, l, t, r, b, rad| {
+        if let Some(path) = rounded(l, t, r, b, rad) {
+            layer.stroke_path(&path, &black(), &Stroke { width: stroke, ..Stroke::default() }, Transform::identity(), None);
+        }
+    };
+    match style {
+        LineStyle::Solid => ring(layer, l, t, r, b, rad),
+        LineStyle::Double => {
+            ring(layer, l, t, r, b, rad);
+            let gap = 2.0 * stroke;
+            ring(layer, l + gap, t + gap, r - gap, b - gap, (rad - gap).max(0.0));
+        }
+        LineStyle::Dashed => {
+            let s = stroke.round().max(1.0);
+            // Without rounded corners the dashes of two sides meet in the corner square.
+            let ext = if rad < 0.5 { s / 2.0 } else { 0.0 };
+            let (xa, xb, ya, yb) = (l + rad - ext, r - rad + ext, t + rad - ext, b - rad + ext);
+            for (off, len) in dashes(xb - xa, s) {
+                fill_box(layer, xa + off, 0.0, xa + off + len, s);
+                fill_box(layer, xa + off, h - s, xa + off + len, h);
+            }
+            for (off, len) in dashes(yb - ya, s) {
+                fill_box(layer, 0.0, ya + off, s, ya + off + len);
+                fill_box(layer, w - s, ya + off, w, ya + off + len);
+            }
+            if rad >= 0.5 {
+                // Solid corner arcs hold the dashed sides together.
+                let mut pb = PathBuilder::new();
+                for (c, from, to) in [
+                    ((r, t), (r - rad, t), (r, t + rad)),
+                    ((r, b), (r, b - rad), (r - rad, b)),
+                    ((l, b), (l + rad, b), (l, b - rad)),
+                    ((l, t), (l, t + rad), (l + rad, t)),
+                ] {
+                    pb.move_to(from.0, from.1);
+                    pb.quad_to(c.0, c.1, to.0, to.1);
+                }
+                if let Some(path) = pb.finish() {
+                    layer.stroke_path(&path, &black(), &Stroke { width: s, ..Stroke::default() }, Transform::identity(), None);
+                }
+            }
+        }
+        LineStyle::Dotted => {
+            let arc = |c: (f32, f32), a: (f32, f32), b: (f32, f32)| -> Vec<(f32, f32)> {
+                (0..=12)
+                    .map(|i| {
+                        let u = i as f32 / 12.0;
+                        let (p, q, v) = ((1.0 - u).powi(2), 2.0 * u * (1.0 - u), u * u);
+                        (p * a.0 + q * c.0 + v * b.0, p * a.1 + q * c.1 + v * b.1)
+                    })
+                    .collect()
+            };
+            let pieces = vec![
+                vec![(l + rad, t), (r - rad, t)],
+                arc((r, t), (r - rad, t), (r, t + rad)),
+                vec![(r, t + rad), (r, b - rad)],
+                arc((r, b), (r, b - rad), (r - rad, b)),
+                vec![(r - rad, b), (l + rad, b)],
+                arc((l, b), (l + rad, b), (l, b - rad)),
+                vec![(l, b - rad), (l, t + rad)],
+                arc((l, t), (l, t + rad), (l + rad, t)),
+            ];
+            dots(layer, &pieces, stroke, true);
+        }
+    }
+}
+
+fn draw_line(layer: &mut Pixmap, stroke: f32, style: LineStyle) {
+    let (w, h) = (layer.width() as f32, layer.height() as f32);
+    let horizontal = w >= h;
+    let (long, cross) = if horizontal { (w, h) } else { (h, w) };
+    let s = stroke.round().max(1.0);
+    // Along the line, then across it.
+    let bar = |layer: &mut Pixmap, a: f32, b: f32, c0: f32, c1: f32| {
+        if horizontal { fill_box(layer, a, c0, b, c1) } else { fill_box(layer, c0, a, c1, b) }
+    };
+    let mid = cross / 2.0;
+    match style {
+        LineStyle::Solid => bar(layer, 0.0, long, mid - s / 2.0, mid + s / 2.0),
+        LineStyle::Double => {
+            bar(layer, 0.0, long, mid - 1.5 * s, mid - 0.5 * s);
+            bar(layer, 0.0, long, mid + 0.5 * s, mid + 1.5 * s);
+        }
+        LineStyle::Dashed => {
+            for (off, len) in dashes(long, s) {
+                bar(layer, off, off + len, mid - s / 2.0, mid + s / 2.0);
+            }
+        }
+        LineStyle::Dotted => {
+            let (a, b) = if horizontal { ((s / 2.0, mid), (long - s / 2.0, mid)) } else { ((mid, s / 2.0), (mid, long - s / 2.0)) };
+            dots(layer, &[vec![a, b]], s, false);
+        }
     }
 }
 
@@ -447,6 +638,140 @@ mod tests {
         // Even mid-grey becomes a pattern of about half the dots.
         let photo = image::GrayImage::from_pixel(40, 40, image::Luma([128]));
         assert!((600..1000).contains(&ink(photo)));
+    }
+
+    fn px(b: &Bitmap, x: u32, y: u32) -> bool {
+        b.pixels[(y * b.width + x) as usize] == 0
+    }
+
+    /// Number of black runs along a row or column.
+    fn runs(b: &Bitmap, horizontal: bool, at: u32, from: u32, to: u32) -> usize {
+        let mut n = 0;
+        let mut prev = false;
+        for i in from..to {
+            let now = if horizontal { px(b, i, at) } else { px(b, at, i) };
+            n += (now && !prev) as usize;
+            prev = now;
+        }
+        n
+    }
+
+    fn one(kind: Kind, x: f32, y: f32, w: f32, h: f32) -> Bitmap {
+        let mut label = Label::text("29x90", "x").unwrap();
+        label.objects = vec![Object { x, y, w, h, rotation: 0.0, kind }];
+        renderer().render(&label).unwrap()
+    }
+
+    fn rect(stroke: f32, radius: f32, style: LineStyle, fill: bool) -> Kind {
+        Kind::Rect { stroke, radius, style, fill }
+    }
+
+    fn ink(b: &Bitmap) -> usize {
+        b.pixels.iter().filter(|p| **p == 0).count()
+    }
+
+    #[test]
+    fn rect_styles_differ_along_the_edge() {
+        // Frame 200 x 60 pt at (10, 4): 833 x 250 px from (42, 17).
+        let (x0, x1, y0) = (42, 42 + 833, 17);
+        let solid = one(rect(1.5, 0.0, LineStyle::Solid, false), 10.0, 4.0, 200.0, 60.0);
+        assert_eq!(runs(&solid, true, y0 + 2, x0, x1), 1);
+        assert!(!px(&solid, 400, 100), "outline only");
+        let dashed = one(rect(1.5, 0.0, LineStyle::Dashed, false), 10.0, 4.0, 200.0, 60.0);
+        let n = runs(&dashed, true, y0 + 2, x0, x1);
+        assert!((10..60).contains(&n), "dashes {n}");
+        assert!(px(&dashed, x0 + 2, y0 + 2) && px(&dashed, x1 - 3, y0 + 2), "corners are closed");
+        assert!(px(&dashed, x0 + 2, 17 + 250 - 3) && px(&dashed, x1 - 3, 17 + 250 - 3));
+        let dotted = one(rect(1.5, 0.0, LineStyle::Dotted, false), 10.0, 4.0, 200.0, 60.0);
+        let d = runs(&dotted, true, y0 + 3, x0, x1);
+        assert!(d > n, "dots {d} vs dashes {n}");
+        assert!(ink(&dotted) < ink(&solid) && ink(&dashed) < ink(&solid));
+        // Rounded dashed frame: gaps remain, corners are drawn.
+        let round = one(rect(1.5, 8.0, LineStyle::Dashed, false), 10.0, 4.0, 200.0, 60.0);
+        assert!(runs(&round, true, y0 + 2, x0 + 40, x1 - 40) >= 8);
+        assert!(ink(&round) > 0);
+    }
+
+    #[test]
+    fn double_frame_has_two_lines_and_fill_is_solid() {
+        let double = one(rect(1.5, 6.0, LineStyle::Double, false), 10.0, 4.0, 200.0, 60.0);
+        assert_eq!(runs(&double, false, 400, 17, 17 + 250), 4, "two lines at top and bottom");
+        let solid = one(rect(1.5, 6.0, LineStyle::Solid, false), 10.0, 4.0, 200.0, 60.0);
+        assert_eq!(runs(&solid, false, 400, 17, 17 + 250), 2);
+        // Total thickness about three strokes (6 px each).
+        let first = (17..40).take_while(|y| !px(&double, 400, *y)).count();
+        let thick = (17 + first as u32..60).take_while(|y| px(&double, 400, *y) || *y < 17 + first as u32 + 20).filter(|y| px(&double, 400, *y)).count();
+        assert!(thick >= 10 && thick <= 14, "{thick}");
+        let filled = one(rect(1.5, 6.0, LineStyle::Solid, true), 10.0, 4.0, 200.0, 60.0);
+        assert!(px(&filled, 400, 140) && px(&filled, 60, 40));
+        assert!(!px(&filled, 42, 17), "rounded corner stays white");
+        assert!(ink(&filled) > 5 * ink(&solid));
+    }
+
+    #[test]
+    fn line_follows_the_longer_axis_and_is_centred() {
+        // 100 x 20 pt box at (10, 10): 417 x 83 px from (42, 42); the line is 6 px thick at y 83.
+        let h = one(Kind::Line { stroke: 1.5, style: LineStyle::Solid }, 10.0, 10.0, 100.0, 20.0);
+        let (l, t, r, b) = black_bounds(&h);
+        assert_eq!((l, r), (42, 42 + 416));
+        assert!((5..=7).contains(&(b - t + 1)), "{}", b - t + 1);
+        assert!(((t + b) as i32 - 2 * 83).abs() <= 2, "{t} {b}");
+        let v = one(Kind::Line { stroke: 1.5, style: LineStyle::Solid }, 10.0, 10.0, 20.0, 60.0);
+        let (l, t, r, b) = black_bounds(&v);
+        assert!((t as i32 - 42).abs() <= 1 && ((b - t + 1) as i32 - 250).abs() <= 1, "{t} {b}");
+        assert!((5..=7).contains(&(r - l + 1)) && ((l + r) as i32 - 2 * 83).abs() <= 2);
+        let dashed = one(Kind::Line { stroke: 1.5, style: LineStyle::Dashed }, 10.0, 10.0, 100.0, 20.0);
+        let n = runs(&dashed, true, 83, 42, 460);
+        assert!(n >= 8, "{n}");
+        let dotted = one(Kind::Line { stroke: 1.5, style: LineStyle::Dotted }, 10.0, 10.0, 100.0, 20.0);
+        assert!(runs(&dotted, true, 83, 42, 460) > n);
+        let double = one(Kind::Line { stroke: 1.5, style: LineStyle::Double }, 10.0, 10.0, 100.0, 20.0);
+        assert_eq!(runs(&double, false, 200, 42, 125), 2);
+        let (_, t, _, b) = black_bounds(&double);
+        assert!((16..=20).contains(&(b - t + 1)), "three strokes thick: {}", b - t + 1);
+    }
+
+    #[test]
+    fn inverted_text_is_white_on_black_and_underline_adds_ink() {
+        let text = |invert, underline| Kind::Text {
+            text: "Sekt".into(),
+            font: "Helvetica".into(),
+            bold: true,
+            italic: false,
+            size: 24.0,
+            auto_fit: true,
+            align: Align::Center,
+            invert,
+            underline,
+        };
+        let plain = one(text(false, false), 10.0, 10.0, 200.0, 50.0);
+        let inv = one(text(true, false), 10.0, 10.0, 200.0, 50.0);
+        // Box 833 x 208 px from (42, 42); corner is rounded, the margin just inside is black.
+        assert!(!px(&inv, 42, 42) && px(&inv, 42 + 6, 42 + 60) && px(&inv, 42 + 100, 42 + 5));
+        assert!(ink(&inv) > 3 * ink(&plain), "mostly black box");
+        // White glyphs inside: both colours in the middle band.
+        let mid_white = (200..700).filter(|x| !px(&inv, *x, 146)).count();
+        assert!(mid_white > 20 && mid_white < 480, "{mid_white}");
+        let (l, t, r, b) = black_bounds(&inv);
+        assert!(l >= 42 && t >= 42 && r <= 42 + 833 && b <= 42 + 208);
+        let under = one(text(false, true), 10.0, 10.0, 200.0, 50.0);
+        assert!(ink(&under) > ink(&plain) + 300);
+        // The underline is a horizontal bar below the letters.
+        let (_, _, _, bp) = black_bounds(&plain);
+        let (_, _, _, bu) = black_bounds(&under);
+        assert!(bu >= bp);
+        let wide_rows = (0..under.height).filter(|y| runs(&under, true, *y, 0, under.width) == 1 && (0..under.width).filter(|x| px(&under, *x, *y)).count() > 300).count();
+        assert!(wide_rows >= 3, "{wide_rows}");
+    }
+
+    #[test]
+    fn old_labels_render_exactly_as_before() {
+        let old = r#"{"media":"29x90","objects":[{"type":"rect","x":1,"y":1,"w":100,"h":40,"stroke":2,"radius":6},
+            {"type":"text","x":10,"y":8,"w":80,"h":20,"text":"Mus","bold":true}]}"#;
+        let a = renderer().render(&serde_json::from_str(old).unwrap()).unwrap();
+        let spelled = old.replace(r#""radius":6"#, r#""radius":6,"style":"solid","fill":false"#).replace(r#""bold":true"#, r#""bold":true,"invert":false,"underline":false"#);
+        let b = renderer().render(&serde_json::from_str(&spelled).unwrap()).unwrap();
+        assert!(a.pixels == b.pixels && ink(&a) > 0);
     }
 
     #[test]

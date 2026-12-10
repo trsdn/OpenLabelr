@@ -2,7 +2,7 @@
 //! Reading only; anything that cannot be carried over is reported.
 
 use crate::library::Library;
-use crate::model::{default_font, media, Align, Kind, Label, Object, Orientation};
+use crate::model::{default_font, media, Align, Kind, Label, LineStyle, Object, Orientation};
 use anyhow::Context;
 use roxmltree::Node;
 use std::io::Read;
@@ -41,6 +41,22 @@ fn media_id(format: &str, width: f32) -> &'static str {
     }
 }
 
+fn pen_style_name<'a>(style: Node<'a, 'a>) -> Option<&'a str> {
+    child(style, "pen")?.attribute("style")
+}
+
+fn pen_style(style: Node) -> LineStyle {
+    if pen_style_name(style) == Some("DASH") { LineStyle::Dashed } else { LineStyle::Solid }
+}
+
+fn pen_width(style: Node) -> f32 {
+    child(style, "pen").and_then(|p| points(p, "widthX")).unwrap_or(1.5).clamp(0.5, 8.0)
+}
+
+fn brush_is_null(style: Node) -> bool {
+    child(style, "brush").and_then(|b| b.attribute("style")) == Some("NULL")
+}
+
 /// `has_font` tells which families are installed, to report substitutions.
 pub fn import(path: &Path, library: &Library, has_font: &dyn Fn(&str) -> bool) -> anyhow::Result<Imported> {
     let file = std::fs::File::open(path).with_context(|| format!("{} nicht lesbar", path.display()))?;
@@ -75,7 +91,7 @@ pub fn import(path: &Path, library: &Library, has_font: &dyn Fn(&str) -> bool) -
     for node in list.children().filter(Node::is_element) {
         let name = node.tag_name().name();
         let Some(style) = child(node, "objectStyle") else { continue };
-        let (Some(x), Some(y), Some(w), Some(h)) = (points(style, "x"), points(style, "y"), points(style, "width"), points(style, "height")) else {
+        let (Some(mut x), Some(mut y), Some(mut w), Some(mut h)) = (points(style, "x"), points(style, "y"), points(style, "width"), points(style, "height")) else {
             warn(format!("Objekt „{name}“ ohne Position übersprungen"));
             continue;
         };
@@ -106,6 +122,8 @@ pub fn import(path: &Path, library: &Library, has_font: &dyn Fn(&str) -> bool) -
                     size: child(node, "fontExt").and_then(|f| points(f, "size")).unwrap_or(24.0),
                     auto_fit: child(node, "textControl").and_then(|c| c.attribute("control")) == Some("LONGTEXTFIXED"),
                     align,
+                    invert: false,
+                    underline: false,
                 }
             }
             "image" => {
@@ -146,7 +164,26 @@ pub fn import(path: &Path, library: &Library, has_font: &dyn Fn(&str) -> bool) -
             }
             "frame" => {
                 warn("Rahmenmuster als einfacher Rahmen übernommen".into());
-                Kind::Rect { stroke: 1.5, radius: 3.0 }
+                Kind::Rect { stroke: 1.5, radius: 3.0, style: pen_style(style), fill: false }
+            }
+            // Only plain outlines: whether a pattern brush fills the shape is not known.
+            "rect" if brush_is_null(style) && pen_style_name(style).is_some_and(|n| n != "NULL") => {
+                let stroke = pen_width(style);
+                let radius = child(node, "rectStyle").and_then(|r| points(r, "roundnessX")).unwrap_or(0.0).clamp(0.0, 500.0);
+                Kind::Rect { stroke, radius, style: pen_style(style), fill: false }
+            }
+            "poly" if child(node, "polyStyle").and_then(|p| p.attribute("shape")) == Some("LINE") && w.min(h) <= 2.0 && pen_style_name(style).is_some_and(|n| n != "NULL") => {
+                // Straight horizontal or vertical line: give its hairline box a usable thickness.
+                let stroke = pen_width(style);
+                let thick = (3.0 * stroke).max(4.0);
+                if w < h {
+                    x += w / 2.0 - thick / 2.0;
+                    w = thick;
+                } else {
+                    y += h / 2.0 - thick / 2.0;
+                    h = thick;
+                }
+                Kind::Line { stroke, style: pen_style(style) }
             }
             other => {
                 warn(format!("Element „{other}“ wird nicht unterstützt"));
@@ -187,6 +224,37 @@ mod tests {
 Mus</pt:data></text:text>
 <draw:symbol><pt:objectStyle x="18.4pt" y="4.4pt" width="40pt" height="40pt"/><draw:symbolStyle fontName="Zeichen" code="177"/></draw:symbol>
 </pt:objects></style:sheet></pt:body></pt:document>"##;
+
+    #[test]
+    fn imports_dashed_frames_outline_rects_and_lines() {
+        use std::io::Write;
+        let xml = r##"<pt:document xmlns:pt="p" xmlns:style="s" xmlns:draw="d"><pt:body><style:sheet>
+<style:paper width="82.1pt" height="254.6pt" marginLeft="4.4pt" marginTop="8.4pt" orientation="landscape" format="271"/>
+<pt:objects>
+<draw:frame><pt:objectStyle x="8.4pt" y="4.4pt" width="100pt" height="40pt"><pt:pen style="DASH" widthX="0.5pt"/><pt:brush style="PATTERN"/></pt:objectStyle><draw:frameStyle style="3"/></draw:frame>
+<draw:rect><pt:objectStyle x="8.4pt" y="4.4pt" width="50pt" height="20pt"><pt:pen style="INSIDEFRAME" widthX="2pt"/><pt:brush style="NULL"/></pt:objectStyle><draw:rectStyle shape="RECTANGLE" roundnessX="4pt"/></draw:rect>
+<draw:rect><pt:objectStyle x="8.4pt" y="4.4pt" width="50pt" height="20pt"><pt:pen style="INSIDEFRAME" widthX="2pt"/><pt:brush style="PATTERN"/></pt:objectStyle><draw:rectStyle shape="RECTANGLE"/></draw:rect>
+<draw:poly><pt:objectStyle x="40pt" y="10pt" width="0.4pt" height="50pt"><pt:pen style="DASH" widthX="1pt"/><pt:brush style="NULL"/></pt:objectStyle><draw:polyStyle shape="LINE"/></draw:poly>
+</pt:objects></style:sheet></pt:body></pt:document>"##;
+        let dir = std::env::temp_dir().join(format!("ol-lbx-dash-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.lbx");
+        let mut w = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        w.start_file("label.xml", zip::write::SimpleFileOptions::default()).unwrap();
+        w.write_all(xml.as_bytes()).unwrap();
+        w.finish().unwrap();
+        let library = Library::new(&dir);
+        let got = import(&path, &library, &|_| true).unwrap();
+        let kinds: Vec<_> = got.label.objects.iter().map(|o| o.kind.clone()).collect();
+        assert_eq!(kinds.len(), 3, "the pattern-filled rect is skipped: {:?}", got.warnings);
+        assert!(matches!(kinds[0], Kind::Rect { style: LineStyle::Dashed, .. }));
+        assert!(matches!(kinds[1], Kind::Rect { stroke, radius, style: LineStyle::Solid, fill: false } if stroke == 2.0 && radius == 4.0));
+        assert!(matches!(kinds[2], Kind::Line { stroke, style: LineStyle::Dashed } if stroke == 1.0));
+        let line = &got.label.objects[2];
+        assert!(line.h > line.w && (line.w - 4.0).abs() < 0.01, "{}x{}", line.w, line.h);
+        assert!(got.warnings.iter().any(|w| w.contains("rect")));
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn imports_text_and_symbol() {

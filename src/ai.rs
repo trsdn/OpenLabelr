@@ -7,39 +7,67 @@ use anyhow::Context;
 use serde_json::{json, Value};
 use std::time::Duration;
 
-fn system_prompt(media_id: &str) -> anyhow::Result<String> {
-    let m = media(media_id)?;
-    let ids: Vec<_> = MEDIA.iter().map(|m| m.id).collect();
-    let wide = m.long().unwrap_or(200.0);
-    let cross = m.cross();
-    Ok(format!(
-        r#"Du gestaltest Etiketten für einen Schwarzweiß-Thermodrucker (300 dpi). Antworte NUR mit JSON, ohne Erklärung.
+const PROMPT: &str = r#"Du gestaltest Etiketten für einen Schwarzweiß-Thermodrucker (300 dpi). Antworte NUR mit JSON, ohne Erklärung.
 
 Format eines Etiketts:
-{{"media":"{media_id}","orientation":"landscape","objects":[
- {{"type":"text","x":6,"y":4,"w":{tw:.0},"h":{th:.0},"text":"Titel","font":"Helvetica","bold":true,"italic":false,"auto_fit":true,"align":"center"}},
- {{"type":"text","x":6,"y":{sy:.0},"w":{tw:.0},"h":{sh:.0},"text":"Zusatz","bold":false,"auto_fit":true,"align":"center"}}
-]}}
-Weiteres Objekt: {{"type":"rect","x":1,"y":1,"w":…,"h":…,"stroke":2,"radius":5}}
-Maße in Punkt (1/72 Zoll), Ursprung oben links. Bedruckbare Fläche quer: Breite {long}, Höhe {cross:.1}.
+{"media":"$MEDIA","orientation":"landscape","objects":[
+ {"type":"text","x":6,"y":4,"w":$TW,"h":$TH,"text":"Titel","font":"Helvetica","bold":true,"italic":false,"auto_fit":true,"align":"center"},
+ {"type":"text","x":6,"y":$SY,"w":$TW,"h":$SH,"text":"Zusatz","bold":false,"auto_fit":true,"align":"center"}
+]}
+Maße in Punkt (1/72 Zoll), Ursprung oben links. Bedruckbare Fläche quer: Breite $LONG, Höhe $CROSS.
 Mit auto_fit füllt der Text seinen Kasten; ein größerer Kasten bedeutet größere Schrift. \n trennt Zeilen.
-Erlaubte media: {ids}. Nimm {media_id}, außer die Beschreibung verlangt ein anderes.
+Erlaubte media: $IDS. Nimm $MEDIA, außer die Beschreibung verlangt ein anderes.
+
+Weitere Objekte und Eigenschaften (alles außer type, x, y, w, h ist optional):
+- text: "invert":true = weiße Schrift auf schwarzem Kasten (Kasten = x,y,w,h); "underline":true = unterstrichen; "align":"left"|"center"|"right"; "bold", "italic".
+- rect (Rahmen): {"type":"rect","x":1,"y":1,"w":…,"h":…,"stroke":2,"radius":6,"style":"solid","fill":false}. stroke 0.5–8 pt Strichstärke; radius Eckenradius, 0 = eckig; style "solid"|"dashed"|"dotted"|"double" (double ist dreimal so dick wie stroke); fill:true = schwarze Fläche.
+- line: {"type":"line","x":4,"y":40,"w":$TW,"h":4,"stroke":1.5,"style":"solid"} gerade Linie mittig im Kasten, waagerecht wenn w >= h, sonst senkrecht; style wie bei rect.
+Änderungswünsche: „Rahmen dicker/dünner“ = stroke ändern; „gestrichelt“/„gepunktet“/„doppelter Rahmen“ = style des rect; „runde Ecken“ = radius 6, „eckig“ = radius 0; „Rahmen weg“ = rect entfernen; „weiß auf schwarz“ = ein einziger Text mit allen Zeilen (\n), invert:true, Kasten über die ganze Fläche, kein Rahmen; „schwarzer Balken oben“ = Titel mit invert:true in voller Breite oben, Zusatz darunter; „unterstreichen“ = underline:true; „Linie zwischen Titel und Zusatz“ = line-Objekt dazwischen, Kästen so verschieben, dass nichts überlappt.
 
 Regeln:
 - Nur Angaben aus der Beschreibung. Nichts erfinden (keine Mengen, Daten, Haltbarkeiten, Warnungen), nichts Wichtiges weglassen.
+- Zahlen immer als Ziffern, auch wenn die Beschreibung sie ausschreibt: „sechs Flaschen“ → „6 Flaschen“, „dritter Mai“ → „3. Mai“, „zwanzig sechsundzwanzig“ → „2026“, „drei Komma fünf“ → „3,5“. „ein/eine“ als Artikel bleibt Wort. Einheiten nur abkürzen, wenn die Beschreibung es tut.
 - Wörter wie „Etikett“, „Schild“ oder „Warnschild“ beschreiben die Art und werden nicht gedruckt.
-- „heute“ wird zu {{datum}}. Sonst kein Datum.
+- „heute“ wird zu {datum}. Sonst kein Datum.
 - Zusammengesetzte Wörter nicht trennen. Deutsche Rechtschreibung.
 - Der Titel ist deutlich am größten; höchstens drei Textgrößen; Kästen mindestens 14 hoch.
-- Kästen und Symbole überlappen einander nicht und halten 4 Punkt Abstand; in einem Rahmen mindestens 8 Punkt vom Rand.
-- Rahmen und Linien mindestens 1,5 stark. Keine Linien durch Text. Keine Bilder, kein Grau."#,
-        long = m.long().map(|l| format!("{l:.1}")).unwrap_or_else(|| "frei (Endlosrolle, 150 bis 400 passend zur Textmenge)".into()),
-        tw = wide - 12.0,
-        th = cross * 0.58,
-        sy = cross * 0.66,
-        sh = cross * 0.28,
-        ids = ids.join(", "),
-    ))
+- Kästen und Symbole überlappen einander nicht und halten 4 Punkt Abstand; in einem Rahmen mindestens 8 Punkt vom Rand (doppelt: 12).
+- Rahmen und Linien mindestens 1,5 stark. Keine Linien durch Text. Keine Bilder, kein Grau."#;
+
+fn system_prompt(media_id: &str) -> anyhow::Result<String> {
+    let m = media(media_id)?;
+    let ids: Vec<_> = MEDIA.iter().map(|m| m.id).collect();
+    let cross = m.cross();
+    let long = m.long().map(|l| format!("{l:.1}")).unwrap_or_else(|| "frei (Endlosrolle, 150 bis 400 passend zur Textmenge)".into());
+    Ok(PROMPT
+        .replace("$MEDIA", media_id)
+        .replace("$TW", &format!("{:.0}", m.long().unwrap_or(200.0) - 12.0))
+        .replace("$TH", &format!("{:.0}", cross * 0.58))
+        .replace("$SY", &format!("{:.0}", cross * 0.66))
+        .replace("$SH", &format!("{:.0}", cross * 0.28))
+        .replace("$LONG", &long)
+        .replace("$CROSS", &format!("{cross:.1}"))
+        .replace("$IDS", &ids.join(", ")))
+}
+
+/// Built-in layouts as few-shot examples; one line each, in the media's own measures.
+fn examples(media_id: &str) -> String {
+    let round = |v: f32| (v * 10.0).round() / 10.0;
+    let mut out = String::from("Beispiele für gute Gestaltung (nur die Form, die Texte nie übernehmen):\n");
+    for (name, title, detail) in [
+        ("Banner", "Zucker", "Vorrat, {datum}"),
+        ("Mit Linie", "Schrauben M6", "Werkstatt, Regal 2"),
+        ("Doppelrahmen", "Keller", "Hobbyraum"),
+        ("Invertiert", "Vorsicht", "heiß"),
+    ] {
+        let Some(mut label) = crate::suggest::layout(media_id, name, title, detail, None) else { continue };
+        for o in &mut label.objects {
+            (o.x, o.y, o.w, o.h) = (round(o.x), round(o.y), round(o.w), round(o.h));
+        }
+        out.push_str(&serde_json::to_string(&label).unwrap_or_default());
+        out.push('\n');
+    }
+    out
 }
 
 /// Accept the model's answer only if it is a safe, valid label.
@@ -78,9 +106,10 @@ pub fn parse_variants(reply: &str) -> anyhow::Result<Vec<Label>> {
 pub fn variants(settings: &Settings, description: &str, media_id: &str) -> anyhow::Result<Vec<Label>> {
     ensure_configured(settings)?;
     let system = format!(
-        "{}\n{}\nLiefere DREI Entwürfe als {{\"labels\":[…,…,…]}}, in dieser Reihenfolge: 1) schlicht, nur Typografie, 2) mit passendem Symbol links und Text rechts, 3) mit Rahmen. Alle drei enthalten dieselben Angaben. Alle in Helvetica.",
+        "{}\n{}\n{}\nLiefere DREI deutlich verschiedene Entwürfe als {{\"labels\":[…,…,…]}}. Sie unterscheiden sich im Aufbau, nicht nur in fett/normal oder leicht verschobenen Positionen: 1) schlicht, nur Typografie (Titel groß, Zusatz klein), 2) mit passendem Symbol links oder rechts, 3) mit Gestaltungselement (schwarzer Balken, Linie, Doppelrahmen oder gestrichelter Rahmen, auch weiß auf schwarz); wähle es passend zum Inhalt (Warnung: weiß auf schwarz, Adresse: Rahmen, Vorrat: Linie oder Balken). Alle drei enthalten dieselben Angaben. Alle in Helvetica.",
         system_prompt(media_id)?,
-        symbol_list()
+        symbol_list(),
+        examples(media_id)
     );
     let messages = [json!({"role": "system", "content": system}), json!({"role": "user", "content": description})];
     parse_variants(&chat(settings, &messages)?)
@@ -91,7 +120,7 @@ pub fn refine(settings: &Settings, label: &Label, instruction: &str) -> anyhow::
     ensure_configured(settings)?;
     let (pictures, rest): (Vec<_>, Vec<_>) = label.objects.iter().cloned().partition(|o| matches!(o.kind, Kind::Image { .. }));
     let without = Label { objects: rest, ..label.clone() };
-    let system = format!("{}\n{}\nDu änderst das gegebene Etikett. Setze den Wunsch sichtbar um und lass alles andere unverändert. „Größer“ heißt: den Kasten des Titels vergrößern und Nachbarn passend verschieben. Antworte mit genau einem Etikett.", system_prompt(&label.media)?, symbol_list());
+    let system = format!("{}\n{}\nDu änderst das gegebene Etikett. Setze den Wunsch sichtbar um und lass alles andere unverändert; Eigenschaften, die der Wunsch nicht betrifft, bleiben wie sie sind. „Größer“ heißt: den Kasten des Titels vergrößern und Nachbarn passend verschieben. Antworte mit genau einem Etikett.", system_prompt(&label.media)?, symbol_list());
     let user = format!("Etikett: {}\nÄnderung: {instruction}", serde_json::to_string(&without)?);
     let messages = [json!({"role": "system", "content": system}), json!({"role": "user", "content": user})];
     let mut result = parse_reply(&chat(settings, &messages)?)?;
@@ -127,7 +156,7 @@ fn chat(settings: &Settings, messages: &[Value]) -> anyhow::Result<String> {
 pub fn generate(settings: &Settings, description: &str, media_id: &str) -> anyhow::Result<Label> {
     ensure_configured(settings)?;
     let mut messages = vec![
-        json!({"role": "system", "content": system_prompt(media_id)?}),
+        json!({"role": "system", "content": format!("{}\n{}", system_prompt(media_id)?, examples(media_id))}),
         json!({"role": "user", "content": description}),
     ];
     let reply = chat(settings, &messages)?;
@@ -144,6 +173,7 @@ pub fn generate(settings: &Settings, description: &str, media_id: &str) -> anyho
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::LineStyle;
 
     #[test]
     fn reply_with_code_fence_is_accepted() {
@@ -166,26 +196,109 @@ mod tests {
         assert!(parse_variants(r#"{"labels":[]}"#).is_err());
     }
 
+    #[test]
+    fn prompt_documents_every_option_and_examples_are_valid() {
+        for m in MEDIA {
+            let prompt = system_prompt(m.id).unwrap();
+            for key in ["invert", "underline", "\"line\"", "\"style\"", "dashed", "dotted", "double", "fill", "radius", "stroke", "{datum}", "Ziffern", "Bilder"] {
+                assert!(prompt.contains(key), "{key}");
+            }
+            assert!(!prompt.contains('$'), "unfilled placeholder");
+            let shots = examples(m.id);
+            let labels: Vec<_> = shots.lines().skip(1).collect();
+            assert_eq!(labels.len(), 4);
+            for line in labels {
+                let label = parse_reply(line).unwrap_or_else(|e| panic!("{line}: {e:#}"));
+                assert_eq!(label.media, m.id);
+            }
+        }
+        // Few-shot examples use the new options.
+        let shots = examples("29x90");
+        for key in ["\"invert\":true", "\"type\":\"line\"", "\"style\":\"double\""] {
+            assert!(shots.contains(key), "{key}");
+        }
+        println!("prompt {} chars, examples {}", system_prompt("29x90").unwrap().chars().count(), shots.chars().count());
+        assert!(system_prompt("29x90").unwrap().chars().count() < 4500);
+    }
+
+    #[test]
+    fn new_objects_survive_parse_reply() {
+        let reply = r#"{"media":"29x90","objects":[
+            {"type":"text","x":1,"y":1,"w":200,"h":30,"text":"a","invert":true,"underline":true},
+            {"type":"rect","x":1,"y":1,"w":200,"h":60,"stroke":3,"radius":0,"style":"dashed","fill":false},
+            {"type":"line","x":4,"y":40,"w":200,"h":4,"stroke":1.5,"style":"double"}]}"#;
+        let label = parse_reply(reply).unwrap();
+        assert!(matches!(label.objects[1].kind, Kind::Rect { style: LineStyle::Dashed, .. }));
+        assert!(parse_reply(&reply.replace("\"stroke\":3", "\"stroke\":30")).is_err());
+    }
+
     /// Against a real server: OPENLABELR_LIVE_URL=… OPENLABELR_LIVE_MODEL=… cargo test live -- --ignored --nocapture
+    /// Prints the labels as JSON after the checks (set OPENLABELR_LIVE_OUT to also write them to a file).
     #[test]
     #[ignore]
     fn live_variants_and_refine() {
         let var = |name| std::env::var(name).expect(name);
         let settings = Settings { ai_base_url: var("OPENLABELR_LIVE_URL"), ai_model: var("OPENLABELR_LIVE_MODEL"), ..Default::default() };
+        let text_of = |l: &Label| -> String { l.objects.iter().filter_map(|o| if let Kind::Text { text, .. } = &o.kind { Some(text.as_str()) } else { None }).collect::<Vec<_>>().join(" ") };
+        let framed = |style: LineStyle, stroke: f32| {
+            let mut l = crate::suggest::layout("29x90", "Rahmen", "Apfelmus", "heute", None).unwrap();
+            if let Some(Kind::Rect { style: s, stroke: w, .. }) = l.objects.iter_mut().map(|o| &mut o.kind).find(|k| matches!(k, Kind::Rect { .. })) {
+                (*s, *w) = (style, stroke);
+            }
+            l
+        };
         let mut out = Vec::new();
+        let mut failures = Vec::new();
+
+        // Design wishes are executed.
+        let base = framed(LineStyle::Solid, 1.5);
+        let r = refine(&settings, &base, "Rahmen gestrichelt und dicker").unwrap();
+        let ok = r.objects.iter().any(|o| matches!(o.kind, Kind::Rect { style: LineStyle::Dashed, stroke, .. } if stroke > 1.5));
+        if !ok { failures.push("Rahmen gestrichelt und dicker".to_string()); }
+        out.push(base.clone());
+        out.push(r);
+        let r = refine(&settings, &base, "doppelter Rahmen").unwrap();
+        if !r.objects.iter().any(|o| matches!(o.kind, Kind::Rect { style: LineStyle::Double, .. })) { failures.push("doppelter Rahmen".into()); }
+        out.push(r);
+        let r = refine(&settings, &base, "weiß auf schwarz").unwrap();
+        let ok = r.objects.iter().any(|o| matches!(o.kind, Kind::Text { invert: true, .. } | Kind::Rect { fill: true, .. }));
+        if !ok { failures.push("weiß auf schwarz".into()); }
+        out.push(r);
+        let r = refine(&settings, &base, "Rahmen weg").unwrap();
+        if r.objects.iter().any(|o| matches!(o.kind, Kind::Rect { .. })) { failures.push("Rahmen weg".into()); }
+        out.push(r);
+        let r = refine(&settings, &base, "Titel unterstreichen").unwrap();
+        if !r.objects.iter().any(|o| matches!(o.kind, Kind::Text { underline: true, .. })) { failures.push("Titel unterstreichen".into()); }
+        out.push(r);
+        let plain = crate::suggest::layout("29x90", "Mit Zeile", "Apfelmus", "heute", None).unwrap();
+        let r = refine(&settings, &plain, "Linie zwischen Titel und Zusatz").unwrap();
+        if !r.objects.iter().any(|o| matches!(o.kind, Kind::Line { .. })) { failures.push("Linie zwischen Titel und Zusatz".into()); }
+        out.push(r);
+        let r = refine(&settings, &plain, "schwarzer Balken oben").unwrap();
+        if !r.objects.iter().any(|o| matches!(o.kind, Kind::Text { invert: true, .. })) { failures.push("schwarzer Balken oben".into()); }
+        out.push(r);
+
+        // Numbers become digits.
+        let all = variants(&settings, "sechs Flaschen Apfelsaft, dritter Mai", "29x90").unwrap();
+        for l in &all {
+            let t = text_of(l);
+            if !t.contains('6') || t.to_lowercase().contains("sechs") || !t.contains("3. Mai") { failures.push(format!("Ziffern: {t}")); }
+        }
+        if all.len() < 3 { failures.push(format!("nur {} Entwürfe", all.len())); }
+        out.extend(all);
         for (input, media_id) in [
             ("Erdbeermarmelade, heute eingekocht", "29x90"),
             ("Warnschild Sicherungskasten: vor dem Öffnen Hauptschalter aus", "29x90"),
-            ("Max Mustermann, Hauptstr. 5, 12345 Musterstadt", "29x90"),
             ("Kiste Weihnachtsdeko Dachboden Nummer 3", "62x100"),
         ] {
-            let all = variants(&settings, input, media_id).unwrap();
-            out.extend(all);
+            out.extend(variants(&settings, input, media_id).unwrap());
         }
-        let bigger = refine(&settings, &out[0], "Titel größer, Zusatz weg").unwrap();
-        out.push(out[0].clone());
-        out.push(bigger);
-        println!("{}", serde_json::to_string(&out).unwrap());
+        let json = serde_json::to_string(&out).unwrap();
+        println!("{json}");
+        if let Ok(path) = std::env::var("OPENLABELR_LIVE_OUT") {
+            std::fs::write(path, json).unwrap();
+        }
+        assert!(failures.is_empty(), "{failures:?}");
     }
 
     #[test]

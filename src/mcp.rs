@@ -41,11 +41,16 @@ fn allowed_file(file: &str, folders: &[PathBuf]) -> anyhow::Result<String> {
 
 fn tools() -> Value {
     let media: Vec<_> = MEDIA.iter().map(|m| m.id).collect();
+    let label_format = "Vollständiges Etikett wie von get_template: {media, orientation, objects:[…]}, Maße in Punkt. Objekte: \
+        {type:text, x,y,w,h, text, font, bold, italic, size, auto_fit, align:left|center|right, invert (weiß auf schwarz im Kasten), underline}; \
+        {type:rect, x,y,w,h, stroke 0.5–8, radius, style:solid|dashed|dotted|double, fill (schwarze Fläche)}; \
+        {type:line, x,y,w,h, stroke 0.5–8, style} (gerade Linie mittig im Kasten, waagerecht wenn w >= h); \
+        {type:symbol, font, code, x,y,w,h}; {type:image, file}. Fehlende Eigenschaften nehmen Standardwerte.";
     let source = json!({
         "template": {"type": "string", "description": "Name einer Vorlage"},
         "text": {"type": "string", "description": "Einfaches Textetikett, \\n trennt Zeilen"},
         "file": {"type": "string", "description": "Bild oder PDF aus <Bibliothek>/inbox oder einem freigegebenen Ordner"},
-        "label": {"type": "object", "description": "Vollständiges Etikett wie von get_template"},
+        "label": {"type": "object", "description": label_format},
         "media": {"type": "string", "enum": media},
         "values": {"type": "object", "description": "Platzhalter, z. B. {\"inhalt\":\"Mus\"}", "additionalProperties": {"type": "string"}}
     });
@@ -57,7 +62,7 @@ fn tools() -> Value {
         {"name": "list_templates", "description": "Etikettvorlagen auflisten", "inputSchema": object(json!({}), json!([]))},
         {"name": "get_template", "description": "Vorlage als JSON mit ihren Platzhalterfeldern", "inputSchema": object(json!({"name": {"type": "string"}}), json!(["name"]))},
         {"name": "save_template", "description": "Etikett als Vorlage speichern (überschreibt gleichen Namen). Maße in Punkt, wie bei get_template.",
-         "inputSchema": object(json!({"name": {"type": "string"}, "label": {"type": "object"}}), json!(["name", "label"]))},
+         "inputSchema": object(json!({"name": {"type": "string"}, "label": {"type": "object", "description": label_format}}), json!(["name", "label"]))},
         {"name": "render_preview", "description": "Vorschau als PNG, genau wie gedruckt. Genau eines von template, text, file, label.", "inputSchema": object(source, json!([]))},
         {"name": "print_label", "description": "Etikett auf dem Brother QL-700 drucken. Verbraucht echte Etiketten.", "inputSchema": object(printing, json!([]))},
         {"name": "printer_status", "description": "Ist der Drucker verbunden?", "inputSchema": object(json!({}), json!([]))},

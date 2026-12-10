@@ -61,6 +61,24 @@ pub enum Align {
     Right,
 }
 
+/// How the stroke of a frame or line is drawn.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum LineStyle {
+    #[default]
+    Solid,
+    Dashed,
+    Dotted,
+    Double,
+}
+
+fn is_solid(s: &LineStyle) -> bool {
+    *s == LineStyle::Solid
+}
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum Kind {
@@ -79,6 +97,11 @@ pub enum Kind {
         auto_fit: bool,
         #[serde(default)]
         align: Align,
+        /// White text on a black box (corner radius 3 pt).
+        #[serde(default, skip_serializing_if = "is_false")]
+        invert: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        underline: bool,
     },
     /// `file` is relative to the library's image folder, or an absolute path.
     Image { file: String },
@@ -87,9 +110,28 @@ pub enum Kind {
         stroke: f32,
         #[serde(default)]
         radius: f32,
+        #[serde(default, skip_serializing_if = "is_solid")]
+        style: LineStyle,
+        /// Filled black instead of an outline.
+        #[serde(default, skip_serializing_if = "is_false")]
+        fill: bool,
+    },
+    /// A straight line along the longer side of the box, centred in it.
+    Line {
+        #[serde(default = "default_stroke")]
+        stroke: f32,
+        #[serde(default, skip_serializing_if = "is_solid")]
+        style: LineStyle,
     },
     /// One glyph of a symbol font.
     Symbol { font: String, code: u32 },
+}
+
+impl Kind {
+    /// A plain outline frame.
+    pub fn rect(stroke: f32, radius: f32) -> Kind {
+        Kind::Rect { stroke, radius, style: LineStyle::Solid, fill: false }
+    }
 }
 
 pub fn default_font() -> String {
@@ -152,6 +194,8 @@ impl Label {
                     size: default_size(),
                     auto_fit: true,
                     align: Align::Center,
+                    invert: false,
+                    underline: false,
                 },
             }],
         })
@@ -163,6 +207,14 @@ impl Label {
         for o in &self.objects {
             let finite = [o.x, o.y, o.w, o.h, o.rotation].iter().all(|v| v.is_finite());
             anyhow::ensure!(finite && o.w > 0.0 && o.h > 0.0 && o.w < 3000.0 && o.h < 3000.0, "ungültige Objektgröße");
+            match o.kind {
+                Kind::Rect { stroke, radius, .. } => {
+                    anyhow::ensure!((0.5..=8.0).contains(&stroke), "Linienstärke außerhalb 0,5–8 pt");
+                    anyhow::ensure!((0.0..=500.0).contains(&radius), "Eckenradius außerhalb 0–500 pt");
+                }
+                Kind::Line { stroke, .. } => anyhow::ensure!((0.5..=8.0).contains(&stroke), "Linienstärke außerhalb 0,5–8 pt"),
+                _ => {}
+            }
         }
         if let Some(l) = self.length {
             anyhow::ensure!(l.is_finite() && (20.0..=2800.0).contains(&l), "Länge außerhalb 20–2800 pt");
@@ -256,6 +308,32 @@ mod tests {
         let l = Label::text("62", "x").unwrap();
         let back: Label = serde_json::from_str(&serde_json::to_string(&l).unwrap()).unwrap();
         assert_eq!(l, back);
+    }
+
+    #[test]
+    fn old_json_loads_and_stays_compact() {
+        let old = r#"{"media":"62","objects":[{"type":"rect","x":0,"y":0,"w":50,"h":20,"stroke":2,"radius":3},
+            {"type":"text","x":0,"y":0,"w":50,"h":20,"text":"a"}]}"#;
+        let l: Label = serde_json::from_str(old).unwrap();
+        assert_eq!(l.objects[0].kind, Kind::rect(2.0, 3.0));
+        let out = serde_json::to_string(&l).unwrap();
+        for new in ["style", "fill", "invert", "underline"] {
+            assert!(!out.contains(new), "{new}: {out}");
+        }
+    }
+
+    #[test]
+    fn new_options_roundtrip_and_validate() {
+        let json = r#"{"media":"62","objects":[{"type":"rect","x":0,"y":0,"w":50,"h":20,"style":"double","fill":true},
+            {"type":"line","x":0,"y":0,"w":50,"h":4,"stroke":3,"style":"dotted"},
+            {"type":"text","x":0,"y":0,"w":50,"h":20,"text":"a","invert":true,"underline":true}]}"#;
+        let l: Label = serde_json::from_str(json).unwrap();
+        l.validate().unwrap();
+        assert_eq!(l, serde_json::from_str(&serde_json::to_string(&l).unwrap()).unwrap());
+        for bad in [r#"{"type":"line","stroke":0.1}"#, r#"{"type":"line","stroke":9}"#, r#"{"type":"rect","stroke":20}"#, r#"{"type":"rect","radius":-1}"#] {
+            let j = format!(r#"{{"media":"62","objects":[{{"x":0,"y":0,"w":9,"h":9,{}}}]}}"#, &bad[1..bad.len() - 1]);
+            assert!(serde_json::from_str::<Label>(&j).unwrap().validate().is_err(), "{bad}");
+        }
     }
 
     #[test]

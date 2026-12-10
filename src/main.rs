@@ -9,6 +9,7 @@ mod library;
 mod menu;
 mod mcp;
 mod model;
+mod numbers;
 mod ops;
 mod print;
 mod render;

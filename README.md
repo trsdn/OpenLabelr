@@ -23,7 +23,9 @@ Oben eintippen, was aufs Etikett soll („Erdbeermarmelade, heute“). Sofort er
 fertige Vorschläge aus deinen Vorlagen und eingebauten Layouts, kurz darauf die der KI.
 **Pfeil hoch/runter** oder Klick wählt einen Vorschlag (in Leserichtung; links/rechts bewegen
 den Textcursor). „gläser Apfelmus“ füllt die Vorlage „Gläser“ mit „Apfelmus“. Ein „x6“ am
-Ende der Eingabe heißt sechs Stück; nach dem Druck verschwindet es aus der Zeile.
+Ende der Eingabe heißt sechs Stück (auch „mal 6“, „sechs mal“, „sechsmal“); nach dem Druck
+verschwindet es aus der Zeile. Diktierte Zahlen werden zu Ziffern („sechs Flaschen“ → „6 Flaschen“,
+„dritter Mai“ → „3. Mai“, „drei Komma fünf“ → „3,5“).
 
 **Enter** druckt nicht sofort: oben läuft ein Countdown von 2 s („Druckt in 2 s …“). **Esc**
 oder „Abbrechen“ stoppt ihn, ein zweites Enter druckt gleich, und wird das Etikett währenddessen
@@ -118,7 +120,25 @@ Bilder aus der Bibliothek verwenden.
 `~/Documents/OpenLabelr` (umstellbar mit `openlabelr config --library <ordner>` oder
 `OPENLABELR_LIBRARY`). Eine Vorlage ist eine JSON-Datei, Bilder liegen in `images/`.
 
+### Etikettformat
+
+`{"media":"29x90","orientation":"landscape","objects":[…]}`; alle Maße in Punkt (1/72 Zoll),
+Ursprung oben links. Jedes Objekt hat `type`, `x`, `y`, `w`, `h` (optional `rotation`, im
+Uhrzeigersinn) und je nach Typ:
+
+| `type` | Eigenschaften (Standard) |
+| --- | --- |
+| `text` | `text`, `font` ("Helvetica"), `bold`, `italic`, `size`, `auto_fit` (true), `align` (`left`/`center`/`right`), `invert` (false: weiße Schrift auf schwarzem Kasten, Ecken 3 pt), `underline` (false) |
+| `rect` | `stroke` (1.5, 0.5–8 pt), `radius` (0), `style` (`solid`/`dashed`/`dotted`/`double`, Standard `solid`), `fill` (false; true = schwarze Fläche) |
+| `line` | `stroke` (1.5, 0.5–8 pt), `style` wie bei `rect`; gerade Linie mittig im Kasten, waagerecht wenn `w >= h`, sonst senkrecht |
+| `symbol` | `font`, `code` |
+| `image` | `file` (aus `images/`) |
+
+`double` ist dreimal so dick wie `stroke` (zwei Linien mit einer Linienstärke Abstand).
+Fehlende Eigenschaften nehmen den Standardwert, ältere Vorlagen laden unverändert; die neuen
+Eigenschaften werden nur gespeichert, wenn sie vom Standard abweichen.
+
 ## Noch offen
 
 - Die eingelegte Rolle wird nicht erkannt; das Medium wird gewählt.
-- `.lbx`-Rahmenmuster werden als einfacher Rahmen übernommen.
+- `.lbx`-Rahmenmuster werden als einfacher Rahmen übernommen (gestrichelte Linie bleibt gestrichelt); einfache Rechtecke ohne Füllung und gerade Linien werden übernommen, gefüllte Formen nicht.

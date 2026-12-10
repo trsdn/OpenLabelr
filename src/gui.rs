@@ -5,7 +5,7 @@ use crate::menu::Command;
 use crate::edit::{self, Corner, EditKey, Guide, History, KeyAction, Targets};
 use crate::history;
 use crate::library::Library;
-use crate::model::{media, today, Align, Kind, Label, Object, Orientation, MEDIA, PX_PER_PT};
+use crate::model::{media, today, Align, Kind, Label, LineStyle, Object, Orientation, MEDIA, PX_PER_PT};
 use crate::ops;
 use crate::render::{Bitmap, Renderer};
 use crate::settings::{self, Settings};
@@ -198,15 +198,17 @@ const RESIZE: f32 = 0.35;
 
 /// True when two labels are the same layout up to small shifts and size changes: same medium
 /// and orientation, and every object has a partner of the same kind and content (text, symbol
-/// code, image) nearby. Bold, font, size and alignment do not count; an extra frame does.
+/// code, image) nearby. Bold, font, size and alignment do not count; an extra frame, a
+/// different line style, fill, underline or inverted text does.
 /// `canvas` is the label's size in points.
 fn structure_alike(a: &Label, b: &Label, canvas: (f32, f32)) -> bool {
     fn same_content(a: &Kind, b: &Kind) -> bool {
         match (a, b) {
-            (Kind::Text { text: x, .. }, Kind::Text { text: y, .. }) => x.trim() == y.trim(),
+            (Kind::Text { text: x, invert: i, underline: u, .. }, Kind::Text { text: y, invert: j, underline: v, .. }) => x.trim() == y.trim() && i == j && u == v,
             (Kind::Image { file: x }, Kind::Image { file: y }) => x == y,
             (Kind::Symbol { code: x, .. }, Kind::Symbol { code: y, .. }) => x == y,
-            (Kind::Rect { .. }, Kind::Rect { .. }) => true,
+            (Kind::Rect { style: x, fill: f, .. }, Kind::Rect { style: y, fill: g, .. }) => x == y && f == g,
+            (Kind::Line { style: x, .. }, Kind::Line { style: y, .. }) => x == y,
             _ => false,
         }
     }
@@ -232,14 +234,107 @@ fn structure_alike(a: &Label, b: &Label, canvas: (f32, f32)) -> bool {
     a.media == b.media && a.orientation == b.orientation && a.objects.len() == b.objects.len() && pair(&a.objects, &b.objects, &mut vec![false; b.objects.len()], &near)
 }
 
-/// What a label holds, as a tile name: "KI: Symbol + Rahmen", "KI: zwei Zeilen", "KI: Text".
+/// How an object is called in the "Anpassen" list: "Text: Sekt", "Rahmen", "Linie" …
+fn object_name(o: &Object) -> String {
+    match &o.kind {
+        Kind::Text { text, .. } => {
+            let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+            let short: String = line.chars().take(24).collect();
+            format!("Text: {short}{}", if line.chars().count() > 24 { "…" } else { "" })
+        }
+        Kind::Rect { .. } => "Rahmen".into(),
+        Kind::Line { .. } => "Linie".into(),
+        Kind::Symbol { .. } => "Symbol".into(),
+        Kind::Image { .. } => "Bild".into(),
+    }
+}
+
+/// A horizontal line across the middle of the label.
+fn new_line(canvas: (f32, f32)) -> Object {
+    Object { x: 4.0, y: canvas.1 / 2.0 - 1.0, w: (canvas.0 - 8.0).max(8.0), h: 2.0, rotation: 0.0, kind: Kind::Line { stroke: 1.5, style: LineStyle::Solid } }
+}
+
+fn style_box(ui: &mut egui::Ui, style: &mut LineStyle) {
+    let name = |s: LineStyle| match s {
+        LineStyle::Solid => "Durchgezogen",
+        LineStyle::Dashed => "Gestrichelt",
+        LineStyle::Dotted => "Gepunktet",
+        LineStyle::Double => "Doppelt",
+    };
+    egui::ComboBox::from_id_salt("linestyle").selected_text(name(*style)).show_ui(ui, |ui| {
+        for s in [LineStyle::Solid, LineStyle::Dashed, LineStyle::Dotted, LineStyle::Double] {
+            ui.selectable_value(style, s, name(s));
+        }
+    });
+}
+
+/// Rows the tile grid shows at once: two, or three when more tiles than two rows hold.
+fn tile_rows(tiles: usize, cols: usize) -> usize {
+    if tiles > 2 * cols { 3 } else { 2 }
+}
+
+/// True when both labels use the same line styles, fills, inversions and underlines (the
+/// coarse picture comparison cannot tell a dashed frame from a solid one).
+fn same_finish(a: &Label, b: &Label) -> bool {
+    let finish = |l: &Label| {
+        let mut v: Vec<String> = l
+            .objects
+            .iter()
+            .filter_map(|o| match &o.kind {
+                Kind::Text { invert, underline, .. } => Some(format!("t{invert}{underline}")),
+                Kind::Rect { style, fill, .. } => Some(format!("r{style:?}{fill}")),
+                Kind::Line { style, .. } => Some(format!("l{style:?}")),
+                _ => None,
+            })
+            .collect();
+        v.sort();
+        v
+    };
+    finish(a) == finish(b)
+}
+
+/// What a label holds, as a tile name: "KI: Symbol + Rahmen", "KI: zwei Zeilen", "KI: Weiß auf Schwarz".
 fn describe(label: &Label) -> String {
-    let has = |f: fn(&Kind) -> bool| label.objects.iter().any(|o| f(&o.kind));
     let lines: usize = label.objects.iter().map(|o| if let Kind::Text { text, .. } = &o.kind { text.lines().filter(|l| !l.trim().is_empty()).count() } else { 0 }).sum();
-    let mut parts: Vec<String> = [(has(|k| matches!(k, Kind::Symbol { .. })), "Symbol"), (has(|k| matches!(k, Kind::Image { .. })), "Bild"), (has(|k| matches!(k, Kind::Rect { .. })), "Rahmen")]
-        .into_iter()
-        .filter_map(|(on, name)| on.then(|| name.to_string()))
-        .collect();
+    let kinds: Vec<&Kind> = label.objects.iter().map(|o| &o.kind).collect();
+    let frame = |style: LineStyle, fill: bool| match (fill, style) {
+        (true, _) => "Fläche",
+        (_, LineStyle::Solid) => "Rahmen",
+        (_, LineStyle::Dashed) => "gestrichelter Rahmen",
+        (_, LineStyle::Dotted) => "gepunkteter Rahmen",
+        (_, LineStyle::Double) => "Doppelrahmen",
+    };
+    let mut parts: Vec<String> = Vec::new();
+    let mut add = |name: &str| {
+        if !parts.iter().any(|p| p == name) {
+            parts.push(name.into());
+        }
+    };
+    let any = |f: fn(&&Kind) -> bool| kinds.iter().any(f);
+    if any(|k| matches!(k, Kind::Symbol { .. })) {
+        add("Symbol");
+    }
+    if any(|k| matches!(k, Kind::Image { .. })) {
+        add("Bild");
+    }
+    for k in &kinds {
+        match k {
+            Kind::Rect { style, fill, .. } => add(frame(*style, *fill)),
+            Kind::Line { style, .. } => add(match style {
+                LineStyle::Solid => "Linie",
+                LineStyle::Double => "Doppellinie",
+                LineStyle::Dashed => "gestrichelte Linie",
+                LineStyle::Dotted => "gepunktete Linie",
+            }),
+            _ => {}
+        }
+    }
+    if any(|k| matches!(k, Kind::Text { invert: true, .. })) {
+        add("Weiß auf Schwarz");
+    }
+    if any(|k| matches!(k, Kind::Text { underline: true, .. })) {
+        add("unterstrichen");
+    }
     match lines {
         0 | 1 if parts.is_empty() => parts.push("Text".into()),
         0 | 1 => {}
@@ -786,7 +881,7 @@ impl App {
         let renderer = &mut self.renderer;
         let (shown, canvas) = (label.filled(&BTreeMap::new(), &today()), renderer.canvas_pt(&label).unwrap_or((200.0, 70.0)));
         let same = self.tiles.iter().any(|t| {
-            renderer.render(&t.label.filled(&BTreeMap::new(), &today())).is_ok_and(|b| alike(&b, &bitmap)) || structure_alike(&t.label.filled(&BTreeMap::new(), &today()), &shown, canvas)
+            same_finish(&t.label, &label) && (renderer.render(&t.label.filled(&BTreeMap::new(), &today())).is_ok_and(|b| alike(&b, &bitmap)) || structure_alike(&t.label.filled(&BTreeMap::new(), &today()), &shown, canvas))
         });
         if !same {
             let name = source(&self.tiles);
@@ -1417,7 +1512,10 @@ impl App {
                 });
             }
             if ui.button("+ Rahmen").clicked() {
-                add = Some(Object { x: 1.0, y: 1.0, w: cw - 2.0, h: ch - 2.0, rotation: 0.0, kind: Kind::Rect { stroke: 1.5, radius: 4.0 } });
+                add = Some(Object { x: 1.0, y: 1.0, w: cw - 2.0, h: ch - 2.0, rotation: 0.0, kind: Kind::rect(1.5, 4.0) });
+            }
+            if ui.button("+ Linie").clicked() {
+                add = Some(new_line((cw, ch)));
             }
             if ui.button("Einfügen").on_hover_text("Bild aus der Zwischenablage").clicked() {
                 paste = true;
@@ -1442,6 +1540,19 @@ impl App {
         let mut remove = false;
         let count = self.label.objects.len();
         let canvas = self.renderer.canvas_pt(&self.label).unwrap_or((200.0, 70.0));
+        match self.selected.and_then(|i| self.label.objects.get(i)) {
+            Some(o) => {
+                ui.label(egui::RichText::new(object_name(o)).strong());
+            }
+            None => {
+                ui.label("Objekt auf dem Etikett anklicken – oder hier wählen:");
+                for (i, o) in self.label.objects.iter().enumerate() {
+                    if ui.selectable_label(false, object_name(o)).clicked() {
+                        self.selected = Some(i);
+                    }
+                }
+            }
+        }
         if let Some(o) = self.selected.and_then(|i| self.label.objects.get_mut(i)) {
             egui::Grid::new("geometry").num_columns(4).show(ui, |ui| {
                 ui.label("X");
@@ -1465,7 +1576,7 @@ impl App {
             });
             ui.add(egui::Slider::new(&mut o.rotation, 0.0..=270.0).step_by(90.0).text("Drehung"));
             match &mut o.kind {
-                Kind::Text { font, bold, italic, size, auto_fit, align, .. } => {
+                Kind::Text { font, bold, italic, size, auto_fit, align, invert, underline, .. } => {
                     egui::ComboBox::from_id_salt("font").width(180.0).selected_text(font.clone()).show_ui(ui, |ui| {
                         for family in &self.families {
                             ui.selectable_value(font, family.clone(), family);
@@ -1474,7 +1585,9 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.checkbox(bold, "Fett");
                         ui.checkbox(italic, "Kursiv");
+                        ui.checkbox(underline, "Unterstrichen");
                     });
+                    ui.checkbox(invert, "Weiß auf Schwarz");
                     ui.checkbox(auto_fit, "Größe automatisch");
                     if !*auto_fit {
                         ui.add(egui::DragValue::new(size).range(4.0..=400.0).suffix(" pt"));
@@ -1485,13 +1598,35 @@ impl App {
                         ui.selectable_value(align, Align::Right, "Rechts");
                     });
                 }
-                Kind::Rect { stroke, radius } => {
+                Kind::Rect { stroke, radius, style, fill } => {
                     egui::Grid::new("frame").num_columns(2).show(ui, |ui| {
                         ui.label("Linie");
                         mm_field(ui, stroke, 0.5..=8.0);
                         ui.end_row();
                         ui.label("Ecken");
                         mm_field(ui, radius, 0.0..=20.0);
+                        ui.end_row();
+                        ui.label("Linienart");
+                        style_box(ui, style);
+                        ui.end_row();
+                    });
+                    ui.checkbox(fill, "Gefüllt (schwarz)");
+                    ui.horizontal(|ui| {
+                        for (name, mm_stroke, mm_radius) in [("Eckig", None, Some(0.0)), ("Rund", None, Some(2.0)), ("Dünn", Some(0.35), None), ("Dick", Some(1.0), None)] {
+                            if ui.small_button(name).clicked() {
+                                *stroke = mm_stroke.map_or(*stroke, edit::to_pt);
+                                *radius = mm_radius.map_or(*radius, edit::to_pt);
+                            }
+                        }
+                    });
+                }
+                Kind::Line { stroke, style } => {
+                    egui::Grid::new("line").num_columns(2).show(ui, |ui| {
+                        ui.label("Linie");
+                        mm_field(ui, stroke, 0.5..=8.0);
+                        ui.end_row();
+                        ui.label("Linienart");
+                        style_box(ui, style);
                         ui.end_row();
                     });
                 }
@@ -1838,7 +1973,7 @@ impl App {
         self.tile_grid(ui);
     }
 
-    /// Suggestions as a wrapping grid, two rows high, scrolling vertically.
+    /// Suggestions as a wrapping grid, two rows high (three when they would not fit into two), scrolling vertically.
     fn tile_grid(&mut self, ui: &mut egui::Ui) {
         let slots = self.slots();
         if slots.is_empty() {
@@ -1850,7 +1985,8 @@ impl App {
         let selected = self.chosen();
         let reveal = std::mem::take(&mut self.reveal);
         let mut clicked = None;
-        egui::ScrollArea::vertical().id_salt("tiles").max_height(2.0 * cell + gap.y + 4.0).auto_shrink([false, true]).show(ui, |ui| {
+        let rows = tile_rows(slots.len(), cols);
+        egui::ScrollArea::vertical().id_salt("tiles").max_height(rows as f32 * cell + gap.y + 4.0).auto_shrink([false, true]).show(ui, |ui| {
             for row in slots.chunks(cols) {
                 ui.horizontal(|ui| {
                     for slot in row {
@@ -2653,13 +2789,70 @@ mod tests {
         shifted.objects[0].x = 50.0;
         assert!(structure_alike(&base, &shifted, canvas), "small shifts, sizes and bold do not matter");
         let mut framed = shifted.clone();
-        framed.objects.push(Object { x: 1.0, y: 1.0, w: 230.0, h: 60.0, rotation: 0.0, kind: Kind::Rect { stroke: 1.5, radius: 4.0 } });
+        framed.objects.push(Object { x: 1.0, y: 1.0, w: 230.0, h: 60.0, rotation: 0.0, kind: Kind::rect(1.5, 4.0) });
         assert!(!structure_alike(&base, &framed, canvas), "an added frame is different");
         assert!(!structure_alike(&base, &make(4.0, 30.0, "Salz", false), canvas), "other text is different");
         assert!(!structure_alike(&base, &make(120.0, 30.0, "Zucker", false), canvas), "a symbol far away is different");
         let mut other = base.clone();
         other.orientation = Orientation::Portrait;
         assert!(!structure_alike(&base, &other, canvas), "orientation counts");
+        let framed_with = |style, fill| {
+            let mut l = base.clone();
+            l.objects.push(Object { x: 1.0, y: 1.0, w: 230.0, h: 60.0, rotation: 0.0, kind: Kind::Rect { stroke: 1.5, radius: 4.0, style, fill } });
+            l
+        };
+        assert!(structure_alike(&framed_with(LineStyle::Solid, false), &framed_with(LineStyle::Solid, false), canvas));
+        assert!(!structure_alike(&framed_with(LineStyle::Solid, false), &framed_with(LineStyle::Dashed, false), canvas), "line style counts");
+        assert!(!structure_alike(&framed_with(LineStyle::Solid, false), &framed_with(LineStyle::Solid, true), canvas), "fill counts");
+        assert!(!same_finish(&framed_with(LineStyle::Solid, false), &framed_with(LineStyle::Dotted, false)));
+        let mut inverted = base.clone();
+        if let Kind::Text { invert, .. } = &mut inverted.objects[0].kind {
+            *invert = true;
+        }
+        assert!(!structure_alike(&base, &inverted, canvas), "inverted text is different");
+        let line = |style| {
+            let mut l = base.clone();
+            l.objects.push(Object { x: 4.0, y: 50.0, w: 200.0, h: 2.0, rotation: 0.0, kind: Kind::Line { stroke: 1.0, style } });
+            l
+        };
+        assert!(structure_alike(&line(LineStyle::Solid), &line(LineStyle::Solid), canvas));
+        assert!(!structure_alike(&line(LineStyle::Solid), &line(LineStyle::Dashed), canvas), "a line's style counts");
+    }
+
+    #[test]
+    fn new_lines_are_valid_selected_and_named() {
+        let mut app = app("line");
+        let canvas = app.renderer.canvas_pt(&app.label).unwrap();
+        app.add_object(new_line(canvas));
+        assert_eq!(app.selected, Some(app.label.objects.len() - 1));
+        assert!(app.label.validate().is_ok());
+        let o = &app.label.objects[app.selected.unwrap()];
+        assert!(matches!(o.kind, Kind::Line { .. }) && o.w > o.h && o.x + o.w <= canvas.0);
+        assert_eq!(object_name(o), "Linie");
+        assert_eq!(object_name(&app.label.objects[0]).split(':').next(), Some("Text"));
+        assert_eq!(tile_rows(10, 5), 2);
+        assert_eq!(tile_rows(11, 5), 3);
+    }
+
+    #[test]
+    fn tile_names_tell_styles_apart() {
+        let base = text_label("Sekt", false);
+        let with = |kind: Kind| {
+            let mut l = base.clone();
+            l.objects.push(Object { x: 1.0, y: 1.0, w: 200.0, h: 40.0, rotation: 0.0, kind });
+            l
+        };
+        let rect = |style, fill| Kind::Rect { stroke: 1.5, radius: 0.0, style, fill };
+        assert_eq!(describe(&with(rect(LineStyle::Double, false))), "KI: Doppelrahmen");
+        assert_eq!(describe(&with(rect(LineStyle::Dashed, false))), "KI: gestrichelter Rahmen");
+        assert_eq!(describe(&with(rect(LineStyle::Solid, true))), "KI: Fläche");
+        assert_eq!(describe(&with(Kind::Line { stroke: 1.0, style: LineStyle::Solid })), "KI: Linie");
+        assert_eq!(describe(&with(Kind::Line { stroke: 1.0, style: LineStyle::Dotted })), "KI: gepunktete Linie");
+        let mut inverted = base.clone();
+        if let Kind::Text { invert, underline, .. } = &mut inverted.objects[0].kind {
+            (*invert, *underline) = (true, true);
+        }
+        assert_eq!(describe(&inverted), "KI: Weiß auf Schwarz + unterstrichen");
     }
 
     #[test]
@@ -2668,7 +2861,7 @@ mod tests {
         let plain = looks(&mut r, &text_label("Erdbeermarmelade", false));
         assert!(alike(&plain, &looks(&mut r, &text_label("Erdbeermarmelade", true))), "bold alone is no news");
         let mut framed = text_label("Erdbeermarmelade", false);
-        framed.objects.push(Object { x: 1.0, y: 1.0, w: 200.0, h: 40.0, rotation: 0.0, kind: Kind::Rect { stroke: 1.5, radius: 4.0 } });
+        framed.objects.push(Object { x: 1.0, y: 1.0, w: 200.0, h: 40.0, rotation: 0.0, kind: Kind::rect(1.5, 4.0) });
         assert!(!alike(&plain, &looks(&mut r, &framed)), "a frame is different");
         assert!(!alike(&plain, &looks(&mut r, &text_label("Erdbeermarmelade\n2026", false))), "an extra line is different");
         let mut symbol = text_label("Erdbeermarmelade", false);
@@ -2683,7 +2876,7 @@ mod tests {
         let mut app = app("ai-names");
         app.tiles.push(Tile::new("Vorlage x".into(), LAYOUT, text_label("Erdbeermarmelade", false)));
         let mut framed = text_label("Erdbeermarmelade", false);
-        framed.objects.push(Object { x: 1.0, y: 1.0, w: 200.0, h: 40.0, rotation: 0.0, kind: Kind::Rect { stroke: 1.5, radius: 4.0 } });
+        framed.objects.push(Object { x: 1.0, y: 1.0, w: 200.0, h: 40.0, rotation: 0.0, kind: Kind::rect(1.5, 4.0) });
         assert_eq!(describe(&framed), "KI: Rahmen");
         assert_eq!(describe(&text_label("a", false)), "KI: Text");
         assert_eq!(describe(&text_label("a\nb", false)), "KI: zwei Zeilen");
@@ -2715,7 +2908,7 @@ mod tests {
         app.selected = Some(0);
         assert_eq!(app.shown_text(), Some(0));
         let mut framed = text_label("x", false);
-        framed.objects.push(Object { x: 1.0, y: 1.0, w: 20.0, h: 20.0, rotation: 0.0, kind: Kind::Rect { stroke: 1.5, radius: 4.0 } });
+        framed.objects.push(Object { x: 1.0, y: 1.0, w: 20.0, h: 20.0, rotation: 0.0, kind: Kind::rect(1.5, 4.0) });
         app.show(framed, String::new());
         app.selected = Some(1);
         assert_eq!(app.shown_text(), None, "a frame has no text field");

@@ -59,18 +59,33 @@ pub fn turns_squarely(o: &Object) -> bool {
     r < 0.5 || r > 89.5
 }
 
-/// Which object a click at `p` means: the smallest one under it. A frame only counts
-/// near its border, or it would cover everything inside it.
+/// Which object a click at `p` means: the smallest one under it. An outline frame only
+/// counts near its border, or it would cover everything inside it; a filled frame counts
+/// everywhere. A line counts within `slop` (at least half its stroke) of its centre line.
 pub fn pick(objects: &[Object], p: Pos2, slop: f32) -> Option<usize> {
     let hit = |o: &Object| {
         let r = visual(o);
         match o.kind {
-            Kind::Rect { stroke, .. } => r.expand(slop).contains(p) && !r.shrink(stroke + slop).contains(p),
+            Kind::Rect { fill: false, stroke, .. } => r.expand(slop).contains(p) && !r.shrink(stroke + slop).contains(p),
+            Kind::Line { stroke, .. } => line_box(r, stroke + 2.0 * slop).contains(p),
             _ => r.expand(slop).contains(p),
         }
     };
-    let area = |o: &Object| visual(o).area();
+    let area = |o: &Object| match o.kind {
+        Kind::Line { stroke, .. } => line_box(visual(o), stroke).area(),
+        _ => visual(o).area(),
+    };
     objects.iter().enumerate().filter(|(_, o)| hit(o)).min_by(|(_, a), (_, b)| area(a).total_cmp(&area(b))).map(|(i, _)| i)
+}
+
+/// The strip `thickness` wide that a line covers: along the longer side of `r`, centred.
+fn line_box(r: Rect, thickness: f32) -> Rect {
+    let half = thickness / 2.0;
+    if r.width() >= r.height() {
+        Rect::from_min_max(pos2(r.min.x - half, r.center().y - half), pos2(r.max.x + half, r.center().y + half))
+    } else {
+        Rect::from_min_max(pos2(r.center().x - half, r.min.y - half), pos2(r.center().x + half, r.max.y + half))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -285,14 +300,14 @@ pub fn long_side(orientation: Orientation, canvas: (f32, f32)) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{media, Align};
+    use crate::model::{media, Align, LineStyle};
 
     fn obj(x: f32, y: f32, w: f32, h: f32) -> Object {
-        Object { x, y, w, h, rotation: 0.0, kind: Kind::Rect { stroke: 1.0, radius: 0.0 } }
+        Object { x, y, w, h, rotation: 0.0, kind: Kind::rect(1.0, 0.0) }
     }
 
     fn text(x: f32, w: f32, t: &str) -> Object {
-        Object { x, y: 0.0, w, h: 10.0, rotation: 0.0, kind: Kind::Text { text: t.into(), font: "Helvetica".into(), bold: false, italic: false, size: 12.0, auto_fit: false, align: Align::Left } }
+        Object { x, y: 0.0, w, h: 10.0, rotation: 0.0, kind: Kind::Text { text: t.into(), font: "Helvetica".into(), bold: false, italic: false, size: 12.0, auto_fit: false, align: Align::Left, invert: false, underline: false } }
     }
 
     fn label(objects: Vec<Object>) -> Label {
@@ -378,6 +393,23 @@ mod tests {
         assert_eq!(pick(&objects, pos2(30.0, 5.0), 2.0), Some(1));
         assert_eq!(pick(&objects, pos2(150.0, 35.0), 2.0), None, "inside the frame is empty label");
         assert_eq!(pick(&objects, pos2(100.5, 0.5), 2.0), Some(0), "the border");
+    }
+
+    #[test]
+    fn filled_frames_inverted_text_and_lines_are_hit_as_intended() {
+        let mut filled = obj(0.0, 0.0, 200.0, 70.0);
+        filled.kind = Kind::Rect { stroke: 1.5, radius: 0.0, style: LineStyle::Solid, fill: true };
+        assert_eq!(pick(&[filled], pos2(150.0, 35.0), 2.0), Some(0), "a filled frame is hit inside");
+        let mut inverted = text(20.0, 60.0, "x");
+        if let Kind::Text { invert, .. } = &mut inverted.kind {
+            *invert = true;
+        }
+        assert_eq!(pick(&[obj(0.0, 0.0, 200.0, 70.0), inverted], pos2(50.0, 9.0), 2.0), Some(1), "inverted text is hit anywhere in its box");
+        let line = Object { x: 10.0, y: 30.0, w: 100.0, h: 20.0, rotation: 0.0, kind: Kind::Line { stroke: 1.0, style: LineStyle::Solid } };
+        let objects = [obj(0.0, 0.0, 200.0, 70.0), line];
+        assert_eq!(pick(&objects, pos2(60.0, 45.0), 6.0), Some(1), "a few points beside the line");
+        assert_eq!(pick(&objects, pos2(60.0, 35.0), 6.0), Some(1));
+        assert_eq!(pick(&objects, pos2(60.0, 60.0), 6.0), None, "far from the line");
     }
 
     #[test]
