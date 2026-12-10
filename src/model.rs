@@ -425,7 +425,8 @@ fn day_offset(name: &str) -> Option<i64> {
     if rest.is_empty() {
         return Some(0);
     }
-    let (sign, digits) = (rest.chars().next()?, &rest[1..]);
+    let mut chars = rest.chars();
+    let (sign, digits) = (chars.next()?, chars.as_str());
     let n: i64 = digits.parse().ok().filter(|_| digits.len() <= 4 && digits.chars().all(|c| c.is_ascii_digit()))?;
     match sign {
         '+' => Some(n),
@@ -502,6 +503,14 @@ pub fn today() -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn odd_date_placeholders_are_left_alone() {
+        for name in ["datumä", "datum€5", "datum+", "datum+x", "datum+99999"] {
+            assert_eq!(super::day_offset(name), None, "{name}");
+        }
+        assert_eq!(super::day_offset("datum-7"), Some(-7));
+    }
+
     use super::*;
 
     #[test]
