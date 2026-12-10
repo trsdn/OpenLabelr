@@ -2,6 +2,7 @@
 
 use crate::library::Library;
 use crate::model::{Kind, Label};
+use crate::print::Cut;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -13,6 +14,8 @@ pub struct Entry {
     pub copies: u32,
     /// Local time, "%d.%m.%Y %H:%M".
     pub printed_at: String,
+    #[serde(default, skip_serializing_if = "Cut::is_each")]
+    pub cut: Cut,
 }
 
 fn file(library: &Library) -> PathBuf {
@@ -29,9 +32,15 @@ pub fn recent(library: &Library) -> Vec<Entry> {
 
 /// Add a print to the history. Printing the same label again as the newest entry
 /// updates that entry instead of adding a duplicate.
+#[cfg(test)]
 pub fn record(library: &Library, label: &Label, copies: u32) -> anyhow::Result<()> {
+    record_with(library, label, copies, Cut::Each)
+}
+
+/// `record` for a print with the given cutting.
+pub fn record_with(library: &Library, label: &Label, copies: u32, cut: Cut) -> anyhow::Result<()> {
     let mut entries = recent(library);
-    let entry = Entry { label: label.clone(), copies, printed_at: chrono::Local::now().format("%d.%m.%Y %H:%M").to_string() };
+    let entry = Entry { label: label.clone(), copies, printed_at: chrono::Local::now().format("%d.%m.%Y %H:%M").to_string(), cut };
     if entries.first().is_some_and(|newest| newest.label == *label) {
         entries[0] = entry;
     } else {
@@ -74,6 +83,19 @@ mod tests {
         assert_eq!((&entries[0].label, entries[0].copies), (&b, 2));
         assert_eq!(entries[1].label, a);
         assert_eq!(entries[0].printed_at.len(), "01.01.2026 10:00".len());
+        std::fs::remove_dir_all(&lib.dir).unwrap();
+    }
+
+    #[test]
+    fn cut_is_stored_only_when_it_is_not_the_default() {
+        let lib = library("cut");
+        let a = Label::text("29x90", "Apfel").unwrap();
+        record(&lib, &a, 2).unwrap();
+        assert!(!std::fs::read_to_string(file(&lib)).unwrap().contains("cut"));
+        record_with(&lib, &Label::text("29x90", "Birne").unwrap(), 2, Cut::End).unwrap();
+        let entries = recent(&lib);
+        assert_eq!((entries[0].cut, entries[1].cut), (Cut::End, Cut::Each));
+        assert!(std::fs::read_to_string(file(&lib)).unwrap().contains(r#""cut": "end""#));
         std::fs::remove_dir_all(&lib.dir).unwrap();
     }
 

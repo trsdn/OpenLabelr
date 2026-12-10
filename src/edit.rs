@@ -1,7 +1,7 @@
 //! Editor logic without any window: millimetres, snapping, corner resizing, hit testing
 //! and the undo stack. Everything is in label points (1/72 inch) unless noted.
 
-use crate::model::{Kind, Label, Media, Object, Orientation};
+use crate::model::{Kind, Label, Media, Object, Orientation, Shape};
 use eframe::egui::{Pos2, Rect, Vec2, pos2, vec2};
 use std::collections::BTreeMap;
 
@@ -66,7 +66,9 @@ pub fn pick(objects: &[Object], p: Pos2, slop: f32) -> Option<usize> {
     let hit = |o: &Object| {
         let r = visual(o);
         match o.kind {
-            Kind::Rect { fill: false, stroke, .. } => r.expand(slop).contains(p) && !r.shrink(stroke + slop).contains(p),
+            Kind::Rect { fill: false, stroke, shape: Shape::Rect, .. } => r.expand(slop).contains(p) && !r.shrink(stroke + slop).contains(p),
+            Kind::Rect { fill: false, stroke, shape: Shape::Ellipse, .. } => in_ellipse(r.expand(slop), p) && !in_ellipse(r.shrink(stroke + slop), p),
+            Kind::Rect { fill: true, shape: Shape::Ellipse, .. } => in_ellipse(r.expand(slop), p),
             Kind::Line { stroke, .. } => line_box(r, stroke + 2.0 * slop).contains(p),
             _ => r.expand(slop).contains(p),
         }
@@ -76,6 +78,27 @@ pub fn pick(objects: &[Object], p: Pos2, slop: f32) -> Option<usize> {
         _ => visual(o).area(),
     };
     objects.iter().enumerate().filter(|(_, o)| hit(o)).min_by(|(_, a), (_, b)| area(a).total_cmp(&area(b))).map(|(i, _)| i)
+}
+
+/// Move object `i` to the very front (drawn last, on top) or the very back; returns its new index.
+pub fn reorder(objects: &mut Vec<Object>, i: usize, to_front: bool) -> usize {
+    if i >= objects.len() {
+        return i;
+    }
+    let o = objects.remove(i);
+    if to_front {
+        objects.push(o);
+        objects.len() - 1
+    } else {
+        objects.insert(0, o);
+        0
+    }
+}
+
+/// True when `p` lies inside the ellipse that fills `r`.
+fn in_ellipse(r: Rect, p: Pos2) -> bool {
+    let (a, b) = (r.width() / 2.0, r.height() / 2.0);
+    a > 0.0 && b > 0.0 && ((p.x - r.center().x) / a).powi(2) + ((p.y - r.center().y) / b).powi(2) <= 1.0
 }
 
 /// The strip `thickness` wide that a line covers: along the longer side of `r`, centred.
@@ -233,7 +256,7 @@ pub fn classify(before: (&Label, &BTreeMap<String, String>), after: (&Label, &BT
         return None;
     }
     let mut same_text = a.clone();
-    if let (Kind::Text { text: t, .. }, Kind::Text { text: n, .. }) = (&mut same_text.kind, &b.kind) {
+    if let (Kind::Text { text: t, .. } | Kind::Code { data: t, .. }, Kind::Text { text: n, .. } | Kind::Code { data: n, .. }) = (&mut same_text.kind, &b.kind) {
         t.clone_from(n);
         if same_text == *b {
             return Some(EditKey::Text(i));
@@ -307,11 +330,42 @@ mod tests {
     }
 
     fn text(x: f32, w: f32, t: &str) -> Object {
-        Object { x, y: 0.0, w, h: 10.0, rotation: 0.0, kind: Kind::Text { text: t.into(), font: "Helvetica".into(), bold: false, italic: false, size: 12.0, auto_fit: false, align: Align::Left, invert: false, underline: false } }
+        Object { x, y: 0.0, w, h: 10.0, rotation: 0.0, kind: Kind::Text { text: t.into(), font: "Helvetica".into(), bold: false, italic: false, size: 12.0, auto_fit: false, align: Align::Left, invert: false, underline: false, valign: Default::default(), line_spacing: 1.0, spacing: 0.0 } }
     }
 
     fn label(objects: Vec<Object>) -> Label {
-        Label { media: "29x90".into(), orientation: Orientation::Landscape, length: None, objects }
+        Label { media: "29x90".into(), orientation: Orientation::Landscape, length: None, numbering: Default::default(), objects }
+    }
+
+    #[test]
+    fn ellipses_are_hit_on_their_outline_or_inside_when_filled() {
+        let ellipse = |fill| Object { x: 0.0, y: 0.0, w: 100.0, h: 60.0, rotation: 0.0, kind: Kind::Rect { stroke: 2.0, radius: 0.0, style: LineStyle::Solid, fill, shape: Shape::Ellipse } };
+        let outline = [ellipse(false)];
+        assert_eq!(pick(&outline, pos2(0.5, 30.0), 2.0), Some(0), "left edge");
+        assert_eq!(pick(&outline, pos2(50.0, 0.5), 2.0), Some(0), "top edge");
+        assert_eq!(pick(&outline, pos2(50.0, 30.0), 2.0), None, "inside misses");
+        assert_eq!(pick(&outline, pos2(2.0, 2.0), 2.0), None, "bounding-box corner is outside the ellipse");
+        let filled = [ellipse(true)];
+        assert_eq!(pick(&filled, pos2(50.0, 30.0), 2.0), Some(0));
+        assert_eq!(pick(&filled, pos2(2.0, 2.0), 2.0), None);
+        // An object inside an outline ellipse is the one that gets picked there.
+        let both = [ellipse(false), obj(30.0, 20.0, 40.0, 20.0)];
+        assert_eq!(pick(&both, pos2(50.0, 30.0), 2.0), None, "inside the outline frame object: only its border counts");
+        assert_eq!(pick(&both, pos2(30.5, 30.0), 2.0), Some(1));
+    }
+
+    #[test]
+    fn reorder_moves_to_the_ends_and_reports_the_new_place() {
+        let mut v = vec![obj(0.0, 0.0, 1.0, 1.0), obj(1.0, 0.0, 1.0, 1.0), obj(2.0, 0.0, 1.0, 1.0)];
+        let xs = |v: &[Object]| v.iter().map(|o| o.x as i32).collect::<Vec<_>>();
+        assert_eq!(reorder(&mut v, 0, true), 2);
+        assert_eq!(xs(&v), [1, 2, 0]);
+        assert_eq!(reorder(&mut v, 2, false), 0);
+        assert_eq!(xs(&v), [0, 1, 2]);
+        assert_eq!(reorder(&mut v, 1, false), 0);
+        assert_eq!(xs(&v), [1, 0, 2]);
+        assert_eq!(reorder(&mut v, 9, true), 9, "out of range changes nothing");
+        assert_eq!(xs(&v), [1, 0, 2]);
     }
 
     #[test]
@@ -398,7 +452,7 @@ mod tests {
     #[test]
     fn filled_frames_inverted_text_and_lines_are_hit_as_intended() {
         let mut filled = obj(0.0, 0.0, 200.0, 70.0);
-        filled.kind = Kind::Rect { stroke: 1.5, radius: 0.0, style: LineStyle::Solid, fill: true };
+        filled.kind = Kind::Rect { stroke: 1.5, radius: 0.0, style: LineStyle::Solid, fill: true, shape: Default::default() };
         assert_eq!(pick(&[filled], pos2(150.0, 35.0), 2.0), Some(0), "a filled frame is hit inside");
         let mut inverted = text(20.0, 60.0, "x");
         if let Kind::Text { invert, .. } = &mut inverted.kind {

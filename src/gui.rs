@@ -3,10 +3,11 @@
 
 use crate::menu::Command;
 use crate::edit::{self, Corner, EditKey, Guide, History, KeyAction, Targets};
-use crate::history;
+use crate::{code, history};
 use crate::library::Library;
-use crate::model::{media, today, Align, Kind, Label, LineStyle, Object, Orientation, MEDIA, PX_PER_PT};
+use crate::model::{media, today, Align, ImageMode, Kind, Label, LineStyle, Object, Orientation, Shape, Symbology, VAlign, MEDIA, PX_PER_PT};
 use crate::ops;
+use crate::print::Cut;
 use crate::render::{Bitmap, Renderer};
 use crate::settings::{self, Settings};
 use crate::{suggest, symbols};
@@ -29,6 +30,7 @@ const PRINTER_POLL: Duration = Duration::from_secs(3);
 const EDIT_PAUSE: Duration = Duration::from_secs(1);
 const UNDO_STEPS: usize = 100;
 const LABEL_TEXT: &str = "label-text";
+const CODE_DATA: &str = "code-data";
 const CANVAS_ID: &str = "canvas";
 /// Screen pixels within which an edge snaps, and within which a corner handle is grabbed.
 const SNAP_PX: f32 = 6.0;
@@ -68,7 +70,7 @@ pub fn run(start: Option<String>) -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("Fenster konnte nicht geöffnet werden: {e}"))
 }
 
-type Printer = fn(&mut Renderer, &Label, u32) -> anyhow::Result<String>;
+type Printer = fn(&mut Renderer, &Label, u32, Cut) -> anyhow::Result<String>;
 
 /// Order of the suggestion sources in the grid.
 const TEMPLATE: u8 = 0;
@@ -204,10 +206,14 @@ const RESIZE: f32 = 0.35;
 fn structure_alike(a: &Label, b: &Label, canvas: (f32, f32)) -> bool {
     fn same_content(a: &Kind, b: &Kind) -> bool {
         match (a, b) {
-            (Kind::Text { text: x, invert: i, underline: u, .. }, Kind::Text { text: y, invert: j, underline: v, .. }) => x.trim() == y.trim() && i == j && u == v,
-            (Kind::Image { file: x }, Kind::Image { file: y }) => x == y,
+            (
+                Kind::Text { text: x, invert: i, underline: u, valign: va, line_spacing: la, spacing: sa, .. },
+                Kind::Text { text: y, invert: j, underline: v, valign: vb, line_spacing: lb, spacing: sb, .. },
+            ) => x.trim() == y.trim() && i == j && u == v && va == vb && la == lb && sa == sb,
+            (Kind::Image { file: x, mode: m, invert: i }, Kind::Image { file: y, mode: n, invert: j }) => x == y && m == n && i == j,
             (Kind::Symbol { code: x, .. }, Kind::Symbol { code: y, .. }) => x == y,
-            (Kind::Rect { style: x, fill: f, .. }, Kind::Rect { style: y, fill: g, .. }) => x == y && f == g,
+            (Kind::Code { data: x, symbology: s }, Kind::Code { data: y, symbology: t }) => x == y && s == t,
+            (Kind::Rect { style: x, fill: f, shape: s, .. }, Kind::Rect { style: y, fill: g, shape: t, .. }) => x == y && f == g && s == t,
             (Kind::Line { style: x, .. }, Kind::Line { style: y, .. }) => x == y,
             _ => false,
         }
@@ -242,11 +248,46 @@ fn object_name(o: &Object) -> String {
             let short: String = line.chars().take(24).collect();
             format!("Text: {short}{}", if line.chars().count() > 24 { "…" } else { "" })
         }
+        Kind::Rect { shape: Shape::Ellipse, .. } => "Ellipse".into(),
         Kind::Rect { .. } => "Rahmen".into(),
         Kind::Line { .. } => "Linie".into(),
         Kind::Symbol { .. } => "Symbol".into(),
         Kind::Image { .. } => "Bild".into(),
+        Kind::Code { symbology, .. } => symbology_name(*symbology).into(),
     }
+}
+
+/// What the field menu of a text offers: name and placeholder, appended to the text.
+const FIELDS: [(&str, &str); 6] = [
+    ("Datum", "{datum}"),
+    ("Datum + 30 Tage", "{datum+30}"),
+    ("Uhrzeit", "{zeit}"),
+    ("Laufende Nummer", "{nr}"),
+    ("Jahr", "{jahr}"),
+    ("Kalenderwoche", "{kw}"),
+];
+
+fn symbology_name(s: Symbology) -> &'static str {
+    match s {
+        Symbology::Qr => "QR-Code",
+        Symbology::Code128 => "Code 128",
+        Symbology::Ean13 => "EAN-13",
+    }
+}
+
+/// The label as the preview draws it: a code that cannot be drawn shows as a dashed box,
+/// so the error can be told at the field instead of the preview going blank.
+fn drawable(label: &Label) -> Label {
+    let mut label = label.clone();
+    for o in &mut label.objects {
+        if matches!(&o.kind, Kind::Code { data, symbology } if code::problem(data, *symbology, o.w, o.h).is_some()) {
+            o.kind = Kind::rect(1.5, 0.0);
+            if let Kind::Rect { style, .. } = &mut o.kind {
+                *style = LineStyle::Dashed;
+            }
+        }
+    }
+    label
 }
 
 /// A horizontal line across the middle of the label.
@@ -281,16 +322,18 @@ fn same_finish(a: &Label, b: &Label) -> bool {
             .objects
             .iter()
             .filter_map(|o| match &o.kind {
-                Kind::Text { invert, underline, .. } => Some(format!("t{invert}{underline}")),
-                Kind::Rect { style, fill, .. } => Some(format!("r{style:?}{fill}")),
+                Kind::Text { invert, underline, valign, line_spacing, spacing, .. } => Some(format!("t{invert}{underline}{valign:?}{line_spacing}{spacing}")),
+                Kind::Rect { style, fill, shape, .. } => Some(format!("r{style:?}{fill}{shape:?}")),
                 Kind::Line { style, .. } => Some(format!("l{style:?}")),
+                Kind::Code { symbology, .. } => Some(format!("c{symbology:?}")),
+                Kind::Image { mode, invert, .. } => Some(format!("i{mode:?}{invert}")),
                 _ => None,
             })
             .collect();
         v.sort();
         v
     };
-    finish(a) == finish(b)
+    finish(a) == finish(b) && a.numbering == b.numbering
 }
 
 /// What a label holds, as a tile name: "KI: Symbol + Rahmen", "KI: zwei Zeilen", "KI: Weiß auf Schwarz".
@@ -318,7 +361,19 @@ fn describe(label: &Label) -> String {
         add("Bild");
     }
     for k in &kinds {
+        if let Kind::Code { symbology, .. } = k {
+            add(if *symbology == Symbology::Qr { "QR-Code" } else { "Strichcode" });
+        }
+    }
+    for k in &kinds {
         match k {
+            Kind::Rect { style, fill, shape: Shape::Ellipse, .. } => add(match (fill, style) {
+                (true, _) => "gefüllte Ellipse",
+                (_, LineStyle::Solid) => "Ellipse",
+                (_, LineStyle::Dashed) => "gestrichelte Ellipse",
+                (_, LineStyle::Dotted) => "gepunktete Ellipse",
+                (_, LineStyle::Double) => "doppelte Ellipse",
+            }),
             Kind::Rect { style, fill, .. } => add(frame(*style, *fill)),
             Kind::Line { style, .. } => add(match style {
                 LineStyle::Solid => "Linie",
@@ -334,6 +389,18 @@ fn describe(label: &Label) -> String {
     }
     if any(|k| matches!(k, Kind::Text { underline: true, .. })) {
         add("unterstrichen");
+    }
+    if any(|k| matches!(k, Kind::Text { valign: VAlign::Top, .. })) {
+        add("Text oben");
+    }
+    if any(|k| matches!(k, Kind::Text { valign: VAlign::Bottom, .. })) {
+        add("Text unten");
+    }
+    if any(|k| matches!(k, Kind::Text { spacing, .. } if *spacing > 0.0)) {
+        add("gesperrt");
+    }
+    if any(|k| matches!(k, Kind::Text { line_spacing, .. } if *line_spacing > 1.0)) {
+        add("mehr Zeilenabstand");
     }
     match lines {
         0 | 1 if parts.is_empty() => parts.push("Text".into()),
@@ -432,6 +499,7 @@ struct App {
     values: BTreeMap<String, String>,
     selected: Option<usize>,
     copies: u32,
+    cut: Cut,
     series: bool,
     notice: Option<Notice>,
     ai_down: bool,
@@ -492,6 +560,7 @@ impl App {
             values: BTreeMap::new(),
             selected: None,
             copies: 1,
+            cut: Cut::Each,
             series: false,
             notice: None,
             ai_down: false,
@@ -619,7 +688,7 @@ impl App {
     /// settings) has the focus; that one keeps its own undo.
     fn owns_undo(&self, ctx: &egui::Context) -> bool {
         let Some(id) = ctx.memory(|m| m.focused()) else { return true };
-        !ctx.text_edit_focused() || id == egui::Id::new(LABEL_TEXT) || self.label.fields().iter().any(|f| id == value_id(f))
+        !ctx.text_edit_focused() || id == egui::Id::new(LABEL_TEXT) || id == egui::Id::new(CODE_DATA) || self.label.fields().iter().any(|f| id == value_id(f))
     }
 
     /// The object whose text a series splits into lines: the selected one, else the first text.
@@ -644,6 +713,13 @@ impl App {
         if let (Some(i), true) = (self.selected, self.label.objects.len() > 1) {
             self.label.objects.remove(i);
             self.selected = Some(i.saturating_sub(1));
+        }
+    }
+
+    /// Put the selected object on top of all others, or below them; the selection follows.
+    fn move_selected(&mut self, to_front: bool) {
+        if let Some(i) = self.selected {
+            self.selected = Some(edit::reorder(&mut self.label.objects, i, to_front));
         }
     }
 
@@ -961,7 +1037,7 @@ impl App {
         } else {
             let (cw, ch) = self.renderer.canvas_pt(&self.label).unwrap_or((200.0, 70.0));
             let side = (ch.min(cw) - 8.0).max(8.0);
-            self.add_object(Object { x: 4.0, y: 4.0, w: side, h: side, rotation: 0.0, kind: Kind::Image { file } });
+            self.add_object(Object { x: 4.0, y: 4.0, w: side, h: side, rotation: 0.0, kind: Kind::image(file) });
         }
         self.ok("Bild eingefügt");
     }
@@ -1057,14 +1133,25 @@ impl App {
 
     /// The labels the print button produces: every page, or one, or one per line in series mode.
     fn jobs(&self) -> Vec<Label> {
+        let mut jobs = self.raw_jobs();
+        // {nr} counts on across all printed labels: every label takes the copies of the ones before.
+        let mut used = 0i64;
+        for job in &mut jobs {
+            job.numbering.start = job.numbering.start.saturating_add(job.numbering.step.saturating_mul(used));
+            used += self.copies as i64;
+        }
+        jobs
+    }
+
+    fn raw_jobs(&self) -> Vec<Label> {
         let date = today();
         if self.pages.len() > 1 && !self.only_page {
             let shown = |i, page| if i == self.page { &self.label } else { page };
-            return self.pages.iter().enumerate().map(|(i, page)| shown(i, page).filled(&self.values, &date)).collect();
+            return self.pages.iter().enumerate().map(|(i, page)| shown(i, page).filled_open(&self.values, &date)).collect();
         }
         let fields = self.label.fields();
         if !self.series {
-            return vec![self.label.filled(&self.values, &date)];
+            return vec![self.label.filled_open(&self.values, &date)];
         }
         if let Some(first) = fields.first() {
             self.values
@@ -1076,7 +1163,7 @@ impl App {
                 .map(|line| {
                     let mut values = self.values.clone();
                     values.insert(first.clone(), line.into());
-                    self.label.filled(&values, &date)
+                    self.label.filled_open(&values, &date)
                 })
                 .collect()
         } else if let Some((i, text)) = self.text_target().and_then(|i| match &self.label.objects.get(i)?.kind {
@@ -1090,7 +1177,7 @@ impl App {
                     if let Kind::Text { text, .. } = &mut label.objects[i].kind {
                         *text = line.into();
                     }
-                    label.filled(&self.values, &date)
+                    label.filled_open(&self.values, &date)
                 })
                 .collect()
         } else {
@@ -1142,17 +1229,17 @@ impl App {
             return;
         }
         let (tx, rx) = mpsc::channel();
-        let (printer, library, copies, ctx) = (self.printer, self.library.clone(), self.copies, ctx.clone());
+        let (printer, library, copies, cut, ctx) = (self.printer, self.library.clone(), self.copies, self.cut, ctx.clone());
         std::thread::spawn(move || {
             let mut renderer = Renderer::new(library.image_dir());
             let (mut done, mut error) = (0, None);
             for job in &jobs {
-                if let Err(e) = printer(&mut renderer, job, copies) {
+                if let Err(e) = printer(&mut renderer, job, copies, cut) {
                     error = Some(format!("{e:#}"));
                     break;
                 }
                 done += 1;
-                if let Err(e) = history::record(&library, job, copies) {
+                if let Err(e) = history::record_with(&library, job, copies, cut) {
                     eprintln!("Warnung: Verlauf nicht gespeichert: {e:#}");
                 }
             }
@@ -1183,7 +1270,16 @@ impl App {
         match printed.error {
             Some(e) => self.fail(format!("{e} ({} von {} gedruckt)", printed.done, printed.total)),
             None => {
-                self.ok(format!("{} Etikett(en) an den Drucker geschickt", printed.total * printed.copies as usize));
+                let mut text = format!("{} Etikett(en) an den Drucker geschickt", printed.total * printed.copies as usize);
+                if self.label.uses_nr() {
+                    // The next print continues where this one stopped.
+                    let n = &mut self.label.numbering;
+                    n.start = n.start.saturating_add(n.step.saturating_mul((printed.total * printed.copies as usize) as i64));
+                    self.adopted.numbering.start = n.start;
+                    text.push_str(&format!(" – nächste Nummer: {}", n.format(0)));
+                    self.quiet();
+                }
+                self.ok(text);
                 self.copies = 1;
                 // Typing on must not set the quantity again.
                 if suggest::quantity(&self.input).1.is_some() {
@@ -1237,7 +1333,7 @@ impl App {
                 match labels.as_slice() {
                     [] => {}
                     [only] => {
-                        if let Some(Kind::Image { file }) = only.objects.first().map(|o| o.kind.clone()) {
+                        if let Some(Kind::Image { file, .. }) = only.objects.first().map(|o| o.kind.clone()) {
                             self.place_image(file);
                         }
                     }
@@ -1294,7 +1390,7 @@ impl App {
     /// Give the other pages the medium and orientation chosen for this one.
     fn align_pages(&mut self) {
         for page in self.pages.iter_mut().enumerate().filter(|(i, _)| *i != self.page).map(|(_, page)| page) {
-            let Some(Kind::Image { file }) = page.objects.first().map(|o| o.kind.clone()) else { continue };
+            let Some(Kind::Image { file, .. }) = page.objects.first().map(|o| o.kind.clone()) else { continue };
             let Ok(mut fresh) = ops::picture_label(&self.library, file, &self.label.media) else { continue };
             if fresh.orientation != self.label.orientation {
                 let o = &mut fresh.objects[0];
@@ -1495,6 +1591,7 @@ impl App {
         self.load_label(entry.label, String::new());
         if again {
             self.copies = entry.copies;
+            self.cut = entry.cut;
             self.request_print(ctx);
         }
     }
@@ -1517,6 +1614,10 @@ impl App {
             if ui.button("+ Linie").clicked() {
                 add = Some(new_line((cw, ch)));
             }
+            if ui.button("+ Code").clicked() {
+                let side = (ch - 8.0).clamp(20.0, 90.0);
+                add = Some(Object { x: 4.0, y: 4.0, w: side, h: side, rotation: 0.0, kind: Kind::Code { data: "https://".into(), symbology: Symbology::Qr } });
+            }
             if ui.button("Einfügen").on_hover_text("Bild aus der Zwischenablage").clicked() {
                 paste = true;
             }
@@ -1524,7 +1625,7 @@ impl App {
                 if let Some(file) = rfd::FileDialog::new().add_filter("Bild oder PDF", &["png", "jpg", "jpeg", "bmp", "gif", "pdf"]).pick_file() {
                     let result = self.library.add_image(&file);
                     if let Some(file) = self.report(result) {
-                        add = Some(Object { x: 4.0, y: 4.0, w: ch - 8.0, h: ch - 8.0, rotation: 0.0, kind: Kind::Image { file } });
+                        add = Some(Object { x: 4.0, y: 4.0, w: ch - 8.0, h: ch - 8.0, rotation: 0.0, kind: Kind::image(file) });
                     }
                 }
             }
@@ -1538,6 +1639,7 @@ impl App {
         });
 
         let mut remove = false;
+        let mut order = None;
         let count = self.label.objects.len();
         let canvas = self.renderer.canvas_pt(&self.label).unwrap_or((200.0, 70.0));
         match self.selected.and_then(|i| self.label.objects.get(i)) {
@@ -1553,6 +1655,15 @@ impl App {
                 }
             }
         }
+        // The problem of a code is judged on what it will print, placeholders filled.
+        let code_problem = self.selected.and_then(|i| {
+            let shown = self.label.filled(&self.values, &today());
+            let o = shown.objects.get(i)?;
+            match &o.kind {
+                Kind::Code { data, symbology } => code::problem(data, *symbology, o.w, o.h),
+                _ => None,
+            }
+        });
         if let Some(o) = self.selected.and_then(|i| self.label.objects.get_mut(i)) {
             egui::Grid::new("geometry").num_columns(4).show(ui, |ui| {
                 ui.label("X");
@@ -1576,7 +1687,15 @@ impl App {
             });
             ui.add(egui::Slider::new(&mut o.rotation, 0.0..=270.0).step_by(90.0).text("Drehung"));
             match &mut o.kind {
-                Kind::Text { font, bold, italic, size, auto_fit, align, invert, underline, .. } => {
+                Kind::Text { text, font, bold, italic, size, auto_fit, align, invert, underline, valign, line_spacing, spacing } => {
+                    ui.menu_button("Feld einfügen", |ui| {
+                        for (name, placeholder) in FIELDS {
+                            if ui.button(name).clicked() {
+                                text.push_str(placeholder);
+                                ui.close();
+                            }
+                        }
+                    });
                     egui::ComboBox::from_id_salt("font").width(180.0).selected_text(font.clone()).show_ui(ui, |ui| {
                         for family in &self.families {
                             ui.selectable_value(font, family.clone(), family);
@@ -1597,15 +1716,36 @@ impl App {
                         ui.selectable_value(align, Align::Center, "Mitte");
                         ui.selectable_value(align, Align::Right, "Rechts");
                     });
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(valign, VAlign::Top, "Oben");
+                        ui.selectable_value(valign, VAlign::Middle, "Mitte");
+                        ui.selectable_value(valign, VAlign::Bottom, "Unten");
+                    });
+                    egui::Grid::new("spacing").num_columns(2).show(ui, |ui| {
+                        ui.label("Zeilenabstand");
+                        ui.add(egui::DragValue::new(line_spacing).range(0.7..=2.0).speed(0.01).fixed_decimals(2));
+                        ui.end_row();
+                        ui.label("Zeichenabstand");
+                        ui.add(egui::DragValue::new(spacing).range(-1.0..=10.0).speed(0.05).fixed_decimals(1).suffix(" pt"));
+                        ui.end_row();
+                    });
                 }
-                Kind::Rect { stroke, radius, style, fill } => {
+                Kind::Rect { stroke, radius, style, fill, shape } => {
                     egui::Grid::new("frame").num_columns(2).show(ui, |ui| {
+                        ui.label("Form");
+                        egui::ComboBox::from_id_salt("shape").selected_text(if *shape == Shape::Rect { "Rechteck" } else { "Ellipse" }).show_ui(ui, |ui| {
+                            ui.selectable_value(shape, Shape::Rect, "Rechteck");
+                            ui.selectable_value(shape, Shape::Ellipse, "Ellipse");
+                        });
+                        ui.end_row();
                         ui.label("Linie");
                         mm_field(ui, stroke, 0.5..=8.0);
                         ui.end_row();
-                        ui.label("Ecken");
-                        mm_field(ui, radius, 0.0..=20.0);
-                        ui.end_row();
+                        if *shape == Shape::Rect {
+                            ui.label("Ecken");
+                            mm_field(ui, radius, 0.0..=20.0);
+                            ui.end_row();
+                        }
                         ui.label("Linienart");
                         style_box(ui, style);
                         ui.end_row();
@@ -1630,9 +1770,56 @@ impl App {
                         ui.end_row();
                     });
                 }
-                Kind::Image { .. } | Kind::Symbol { .. } => {}
+                Kind::Code { data, symbology } => {
+                    ui.label("Inhalt");
+                    let field = if *symbology == Symbology::Qr { egui::TextEdit::multiline(data).desired_rows(3) } else { egui::TextEdit::singleline(data) };
+                    ui.add(field.id(egui::Id::new(CODE_DATA)).desired_width(f32::INFINITY));
+                    if let Some(problem) = &code_problem {
+                        ui.label(egui::RichText::new(problem).color(RED));
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label("Art");
+                        egui::ComboBox::from_id_salt("symbology").selected_text(symbology_name(*symbology)).show_ui(ui, |ui| {
+                            for s in [Symbology::Qr, Symbology::Code128, Symbology::Ean13] {
+                                ui.selectable_value(symbology, s, symbology_name(s));
+                            }
+                        });
+                    });
+                }
+                Kind::Image { mode, invert, .. } => {
+                    ui.horizontal(|ui| {
+                        ui.label("Darstellung");
+                        egui::ComboBox::from_id_salt("imagemode")
+                            .selected_text(match mode {
+                                ImageMode::Auto => "Automatisch",
+                                ImageMode::Line => "Strichzeichnung",
+                                ImageMode::Photo => "Foto",
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(mode, ImageMode::Auto, "Automatisch");
+                                ui.selectable_value(mode, ImageMode::Line, "Strichzeichnung");
+                                ui.selectable_value(mode, ImageMode::Photo, "Foto");
+                            });
+                    });
+                    ui.checkbox(invert, "Invertieren");
+                }
+                Kind::Symbol { .. } => {}
+            }
+            if count > 1 {
+                let at = self.selected.unwrap_or(0);
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(at + 1 < count, egui::Button::new("Nach vorn")).on_hover_text("Über alle anderen legen").clicked() {
+                        order = Some(true);
+                    }
+                    if ui.add_enabled(at > 0, egui::Button::new("Nach hinten")).on_hover_text("Unter alle anderen legen").clicked() {
+                        order = Some(false);
+                    }
+                });
             }
             remove = count > 1 && ui.button("Objekt entfernen").clicked();
+        }
+        if let Some(to_front) = order {
+            self.move_selected(to_front);
         }
         if remove {
             self.remove_selected();
@@ -1711,7 +1898,7 @@ impl App {
         let enabled = connected && !busy;
         let mut clicked = false;
         ui.horizontal(|ui| {
-            let side = 240.0;
+            let side = if self.copies > 1 { 420.0 } else { 240.0 };
             let mut button = egui::Button::new(egui::RichText::new(text).size(18.0).strong().color(egui::Color32::WHITE)).min_size(egui::vec2((ui.available_width() - side).max(160.0), 40.0));
             if enabled {
                 button = button.fill(BLUE);
@@ -1719,8 +1906,30 @@ impl App {
             clicked = ui.add_enabled(enabled, button).clicked();
             ui.label("Anzahl");
             ui.add(egui::DragValue::new(&mut self.copies).range(1..=crate::print::MAX_COPIES));
+            if self.copies > 1 {
+                egui::ComboBox::from_id_salt("cut").selected_text(if self.cut == Cut::Each { "Schnitt: je Etikett" } else { "Schnitt: am Ende" }).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.cut, Cut::Each, "Nach jedem Etikett schneiden");
+                    ui.selectable_value(&mut self.cut, Cut::End, "Erst am Ende schneiden");
+                });
+            }
             ui.checkbox(&mut self.series, "Serie").on_hover_text("Jede Zeile des Textes wird ein eigenes Etikett – drei Zeilen ergeben drei Etiketten.");
         });
+        if self.label.uses_nr() {
+            let n = &mut self.label.numbering;
+            ui.horizontal(|ui| {
+                ui.label("Nummerierung");
+                ui.label("Start");
+                ui.add(egui::DragValue::new(&mut n.start).range(-1_000_000_000..=1_000_000_000));
+                ui.label("Schritt");
+                ui.add(egui::DragValue::new(&mut n.step).range(-1000..=1000));
+                ui.label("Stellen");
+                ui.add(egui::DragValue::new(&mut n.digits).range(0..=12));
+            });
+            if n.step == 0 {
+                n.step = 1;
+            }
+            ui.small(format!("Erste Nummer {}, danach {}. Nach dem Druck zählt Start weiter.", n.format(0), n.format(1)));
+        }
         if self.pages.len() > 1 {
             let note = if self.only_page {
                 format!("Gedruckt wird nur Seite {}.", self.page + 1)
@@ -2131,7 +2340,7 @@ impl App {
         // Placeholders are shown filled once a value is typed.
         let shown = self.label.filled(&self.values, &today());
         if self.rendered.as_ref() != Some(&shown) {
-            match self.renderer.render(&shown) {
+            match self.renderer.render(&drawable(&shown)) {
                 Ok(bitmap) => {
                     let image = egui::ColorImage::from_gray([bitmap.width as usize, bitmap.height as usize], &bitmap.pixels);
                     self.preview = Some(ui.ctx().load_texture("preview", image, egui::TextureOptions::LINEAR));
@@ -2381,14 +2590,14 @@ mod tests {
     /// Held by a test to keep `slow` waiting.
     static GATE: Mutex<()> = Mutex::new(());
 
-    fn fake(_: &mut Renderer, label: &Label, copies: u32) -> anyhow::Result<String> {
+    fn fake(_: &mut Renderer, label: &Label, copies: u32, _: Cut) -> anyhow::Result<String> {
         SENT.lock().unwrap_or_else(PoisonError::into_inner).push((label.clone(), copies));
         Ok(String::new())
     }
 
-    fn slow(renderer: &mut Renderer, label: &Label, copies: u32) -> anyhow::Result<String> {
+    fn slow(renderer: &mut Renderer, label: &Label, copies: u32, cut: Cut) -> anyhow::Result<String> {
         drop(GATE.lock().unwrap_or_else(PoisonError::into_inner));
-        fake(renderer, label, copies)
+        fake(renderer, label, copies, cut)
     }
 
     fn all_text(label: &Label) -> String {
@@ -2542,7 +2751,7 @@ mod tests {
 
     #[test]
     fn a_failed_print_keeps_quantity_and_says_how_far_it_got() {
-        fn broken(_: &mut Renderer, _: &Label, _: u32) -> anyhow::Result<String> {
+        fn broken(_: &mut Renderer, _: &Label, _: u32, _: Cut) -> anyhow::Result<String> {
             anyhow::bail!("Papier alle")
         }
         let mut app = app("failed");
@@ -2820,7 +3029,7 @@ mod tests {
         assert!(!structure_alike(&base, &other, canvas), "orientation counts");
         let framed_with = |style, fill| {
             let mut l = base.clone();
-            l.objects.push(Object { x: 1.0, y: 1.0, w: 230.0, h: 60.0, rotation: 0.0, kind: Kind::Rect { stroke: 1.5, radius: 4.0, style, fill } });
+            l.objects.push(Object { x: 1.0, y: 1.0, w: 230.0, h: 60.0, rotation: 0.0, kind: Kind::Rect { stroke: 1.5, radius: 4.0, style, fill, shape: Default::default() } });
             l
         };
         assert!(structure_alike(&framed_with(LineStyle::Solid, false), &framed_with(LineStyle::Solid, false), canvas));
@@ -2864,7 +3073,7 @@ mod tests {
             l.objects.push(Object { x: 1.0, y: 1.0, w: 200.0, h: 40.0, rotation: 0.0, kind });
             l
         };
-        let rect = |style, fill| Kind::Rect { stroke: 1.5, radius: 0.0, style, fill };
+        let rect = |style, fill| Kind::Rect { stroke: 1.5, radius: 0.0, style, fill, shape: Shape::Rect };
         assert_eq!(describe(&with(rect(LineStyle::Double, false))), "KI: Doppelrahmen");
         assert_eq!(describe(&with(rect(LineStyle::Dashed, false))), "KI: gestrichelter Rahmen");
         assert_eq!(describe(&with(rect(LineStyle::Solid, true))), "KI: Fläche");
@@ -2875,6 +3084,163 @@ mod tests {
             (*invert, *underline) = (true, true);
         }
         assert_eq!(describe(&inverted), "KI: Weiß auf Schwarz + unterstrichen");
+    }
+
+    #[test]
+    fn codes_are_named_told_apart_and_never_break_the_preview() {
+        let code = |data: &str, symbology| Object { x: 4.0, y: 4.0, w: 60.0, h: 60.0, rotation: 0.0, kind: Kind::Code { data: data.into(), symbology } };
+        assert_eq!(object_name(&code("x", Symbology::Qr)), "QR-Code");
+        assert_eq!(object_name(&code("x", Symbology::Code128)), "Code 128");
+        assert_eq!(object_name(&code("x", Symbology::Ean13)), "EAN-13");
+        let with = |o: Object| {
+            let mut l = text_label("Sekt", false);
+            l.objects.push(o);
+            l
+        };
+        assert_eq!(describe(&with(code("x", Symbology::Qr))), "KI: QR-Code");
+        assert_eq!(describe(&with(code("x", Symbology::Code128))), "KI: Strichcode");
+        let (a, b) = (with(code("https://a.de", Symbology::Qr)), with(code("https://a.de", Symbology::Code128)));
+        assert!(!same_finish(&a, &b) && same_finish(&a, &a));
+        let canvas = (230.0, 70.0);
+        assert!(structure_alike(&a, &a, canvas) && !structure_alike(&a, &b, canvas));
+        assert!(!structure_alike(&a, &with(code("https://b.de", Symbology::Qr)), canvas));
+        // An undrawable code shows as a dashed box, a good one stays.
+        let bad = with(code("12345", Symbology::Ean13));
+        assert!(matches!(drawable(&bad).objects[1].kind, Kind::Rect { style: LineStyle::Dashed, .. }));
+        assert!(app("code-preview").renderer.render(&drawable(&bad)).is_ok());
+        assert_eq!(drawable(&a), a);
+    }
+
+    #[test]
+    fn numbers_continue_across_labels_and_after_the_print() {
+        let mut app = app("numbering");
+        let ctx = egui::Context::default();
+        // The menu entries are all automatic fields, none becomes an input field.
+        for (_, placeholder) in FIELDS {
+            let l = Label::text("29x90", placeholder).unwrap();
+            assert!(l.fields().is_empty(), "{placeholder}");
+        }
+        assert!(FIELDS.iter().any(|(_, p)| *p == "{nr}"));
+        let mut label = Label::text("29x90", "Zähler {nr}").unwrap();
+        label.numbering = crate::model::Numbering { start: 10, step: 5, digits: 0 };
+        app.label = label;
+        app.copies = 3;
+        app.series = true;
+        app.label.objects[0].kind = Kind::Text { text: "Zähler {nr}\nZähler {nr}".into(), font: "Helvetica".into(), bold: true, italic: false, size: 24.0, auto_fit: true, align: Align::Center, invert: false, underline: false, valign: VAlign::Middle, line_spacing: 1.0, spacing: 0.0 };
+        app.selected = Some(0);
+        let jobs = app.jobs();
+        assert_eq!(jobs.len(), 2);
+        assert_eq!((jobs[0].numbering.start, jobs[1].numbering.start), (10, 10 + 3 * 5), "the second line continues after three copies");
+        assert!(all_text(&jobs[0]).contains("{nr}"), "numbered at print time");
+        app.flush_print(&ctx);
+        wait(&mut app);
+        let got: Vec<_> = sent("Zähler").iter().map(|(l, c)| (l.numbering.start, *c)).collect();
+        assert_eq!(got, [(10, 3), (25, 3)]);
+        assert_eq!(app.label.numbering.start, 10 + 6 * 5, "the next print continues");
+        assert!(app.notice.as_ref().is_some_and(|n| n.text.contains("nächste Nummer: 40")), "{:?}", app.notice.as_ref().map(|n| &n.text));
+    }
+
+    #[test]
+    fn front_and_back_follow_the_selection_and_are_one_undo_step() {
+        let mut app = app("order");
+        two_objects(&mut app);
+        let (first, second) = (app.label.objects[0].clone(), app.label.objects[1].clone());
+        app.selected = Some(0);
+        app.quiet();
+        app.move_selected(true);
+        app.track(false, Instant::now());
+        assert_eq!((app.label.objects[0].clone(), app.label.objects[1].clone()), (second.clone(), first.clone()));
+        assert_eq!(app.selected, Some(1), "the selection follows the object");
+        app.move_selected(false);
+        app.track(false, Instant::now() + Duration::from_secs(5));
+        assert_eq!((app.selected, app.label.objects[0].clone()), (Some(0), first.clone()));
+        app.undo();
+        assert_eq!((app.label.objects[0].clone(), app.selected), (second.clone(), Some(1)));
+        app.undo();
+        assert_eq!((app.label.objects[0].clone(), app.selected), (first, Some(0)));
+    }
+
+    #[test]
+    fn the_cut_choice_reaches_the_printer_and_the_history() {
+        static CUTS: Mutex<Vec<(String, Cut)>> = Mutex::new(Vec::new());
+        fn cutting(_: &mut Renderer, label: &Label, _: u32, cut: Cut) -> anyhow::Result<String> {
+            CUTS.lock().unwrap_or_else(PoisonError::into_inner).push((all_text(label), cut));
+            Ok(String::new())
+        }
+        let mut app = app("cut");
+        app.printer = cutting;
+        let ctx = egui::Context::default();
+        assert_eq!(app.cut, Cut::Each, "the default is cutting after each label");
+        app.label = Label::text("29x90", "Schnitt A").unwrap();
+        app.copies = 4;
+        app.cut = Cut::End;
+        app.flush_print(&ctx);
+        wait(&mut app);
+        app.label = Label::text("29x90", "Schnitt B").unwrap();
+        app.cut = Cut::Each;
+        app.flush_print(&ctx);
+        wait(&mut app);
+        let got: Vec<_> = CUTS.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        assert_eq!(got, [("Schnitt A".to_string(), Cut::End), ("Schnitt B".into(), Cut::Each)]);
+        let on_disk = history::recent(&app.library);
+        assert_eq!((on_disk[1].cut, on_disk[0].cut), (Cut::End, Cut::Each));
+        // Printing an entry again brings its cutting back.
+        app.open_entry(1, true, &ctx);
+        assert_eq!((app.cut, app.copies), (Cut::End, 4));
+    }
+
+    #[test]
+    fn image_options_make_designs_different() {
+        let image = |mode, invert| {
+            let mut l = text_label("Sekt", false);
+            l.objects.push(Object { x: 1.0, y: 1.0, w: 40.0, h: 40.0, rotation: 0.0, kind: Kind::Image { file: "a.png".into(), mode, invert } });
+            l
+        };
+        let (base, photo, inverted) = (image(ImageMode::Auto, false), image(ImageMode::Photo, false), image(ImageMode::Auto, true));
+        let canvas = (230.0, 70.0);
+        for other in [&photo, &inverted] {
+            assert!(!same_finish(&base, other) && !structure_alike(&base, other, canvas));
+        }
+        assert!(same_finish(&base, &base.clone()) && structure_alike(&base, &base.clone(), canvas));
+    }
+
+    #[test]
+    fn ellipses_are_named_and_differ_from_frames() {
+        let frame = |shape, style, fill| Object { x: 1.0, y: 1.0, w: 100.0, h: 60.0, rotation: 0.0, kind: Kind::Rect { stroke: 1.5, radius: 0.0, style, fill, shape } };
+        assert_eq!(object_name(&frame(Shape::Ellipse, LineStyle::Solid, false)), "Ellipse");
+        assert_eq!(object_name(&frame(Shape::Rect, LineStyle::Solid, false)), "Rahmen");
+        let with = |o: Object| {
+            let mut l = text_label("Sekt", false);
+            l.objects.push(o);
+            l
+        };
+        for (style, fill, name) in [(LineStyle::Solid, false, "Ellipse"), (LineStyle::Dashed, false, "gestrichelte Ellipse"), (LineStyle::Double, false, "doppelte Ellipse"), (LineStyle::Solid, true, "gefüllte Ellipse")] {
+            assert_eq!(describe(&with(frame(Shape::Ellipse, style, fill))), format!("KI: {name}"));
+        }
+        let (a, b) = (with(frame(Shape::Rect, LineStyle::Solid, false)), with(frame(Shape::Ellipse, LineStyle::Solid, false)));
+        assert!(!same_finish(&a, &b) && !structure_alike(&a, &b, (230.0, 70.0)));
+        assert!(same_finish(&b, &b.clone()) && structure_alike(&b, &b.clone(), (230.0, 70.0)));
+    }
+
+    #[test]
+    fn text_layout_options_make_designs_different() {
+        let base = text_label("Sekt", false);
+        let changed = |f: fn(&mut Kind)| {
+            let mut l = base.clone();
+            f(&mut l.objects[0].kind);
+            l
+        };
+        let top = changed(|k| if let Kind::Text { valign, .. } = k { *valign = VAlign::Top });
+        let loose = changed(|k| if let Kind::Text { line_spacing, .. } = k { *line_spacing = 1.5 });
+        let spaced = changed(|k| if let Kind::Text { spacing, .. } = k { *spacing = 3.0 });
+        let canvas = (230.0, 70.0);
+        for other in [&top, &loose, &spaced] {
+            assert!(!same_finish(&base, other) && !structure_alike(&base, other, canvas));
+        }
+        assert_eq!(describe(&top), "KI: Text oben");
+        assert_eq!(describe(&spaced), "KI: gesperrt");
+        assert_eq!(describe(&loose), "KI: mehr Zeilenabstand");
+        assert!(same_finish(&base, &base.clone()));
     }
 
     #[test]

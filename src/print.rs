@@ -9,6 +9,32 @@ use std::process::Command;
 
 pub const MAX_COPIES: u32 = 99;
 
+/// When the cutter runs in a job of several labels.
+#[derive(serde::Serialize, serde::Deserialize, clap::ValueEnum, Clone, Copy, PartialEq, Debug, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Cut {
+    /// After every label.
+    #[default]
+    Each,
+    /// Only after the last label of the job.
+    End,
+}
+
+impl Cut {
+    pub fn is_each(&self) -> bool {
+        *self == Cut::Each
+    }
+
+    /// Byte of `ESC i A`: cut after this many labels. Cutting after all labels of the job
+    /// leaves only the final cut (255 at most).
+    fn every(self, labels: usize) -> u8 {
+        match self {
+            Cut::Each => 1,
+            Cut::End => labels.clamp(1, 255) as u8,
+        }
+    }
+}
+
 /// Dots across the print head and bytes per raster line.
 const HEAD_DOTS: usize = 720;
 const LINE_BYTES: usize = HEAD_DOTS / 8;
@@ -42,8 +68,57 @@ const MIN_TAPE_LINES: usize = 150;
 const TAPE_FEED_DOTS: u16 = 35;
 
 /// The whole print job: `copies` identical labels, cut after each.
+#[cfg(test)]
 pub fn job(label: &Label, bitmap: &Bitmap, copies: u32) -> anyhow::Result<Vec<u8>> {
+    job_pages(label, &vec![bitmap; copies as usize], Cut::Each)
+}
+
+/// The bitmaps of `copies` printed labels: all the same, unless `{nr}` counts up.
+fn pages(renderer: &mut Renderer, label: &Label, copies: u32) -> anyhow::Result<Vec<Bitmap>> {
+    if !label.uses_nr() {
+        let bitmap = renderer.render(label)?;
+        return Ok(vec![bitmap]);
+    }
+    (0..copies).map(|k| renderer.render(&label.numbered(k))).collect()
+}
+
+/// One page per bitmap, each cut after it. A single bitmap is printed `copies` times.
+fn job_pages(label: &Label, pages: &[&Bitmap], cut: Cut) -> anyhow::Result<Vec<u8>> {
     let roll = roll(&label.media)?;
+    let mut out = vec![0u8; 200]; // clear any half-received command
+    out.extend_from_slice(&[0x1b, b'@']);
+    let mut cached: Option<(*const Bitmap, usize, Vec<u8>)> = None;
+    for (copy, bitmap) in pages.iter().enumerate() {
+        // Identical pages share one raster.
+        if cached.as_ref().is_none_or(|(p, _, _)| !std::ptr::eq(*p, *bitmap)) {
+            let (lines, raster) = raster(label, &roll, bitmap)?;
+            cached = Some((*bitmap, lines, raster));
+        }
+        let Some((_, lines, raster)) = &cached else { continue };
+        // Print information: kind, width, length and line count. A wrong roll makes
+        // the printer stop with a blinking light instead of printing off the label.
+        let kind = if roll.lines.is_some() { 0x0B } else { 0x0A };
+        let mut flags = 0x80 | 0x40 | 0x02 | 0x04;
+        if roll.length_mm > 0 {
+            flags |= 0x08;
+        }
+        out.extend_from_slice(&[0x1b, b'i', b'z', flags, kind, roll.width_mm, roll.length_mm]);
+        out.extend_from_slice(&u32::try_from(*lines)?.to_le_bytes());
+        out.extend_from_slice(&[u8::from(copy > 0), 0]);
+        out.extend_from_slice(&[0x1b, b'i', b'M', 0x40]); // auto cut
+        out.extend_from_slice(&[0x1b, b'i', b'A', cut.every(pages.len())]); // after every label, or only the last
+        out.extend_from_slice(&[0x1b, b'i', b'K', 0x08]); // and at the end
+        let feed = if roll.lines.is_some() { 0 } else { TAPE_FEED_DOTS };
+        out.extend_from_slice(&[0x1b, b'i', b'd']);
+        out.extend_from_slice(&feed.to_le_bytes());
+        out.extend_from_slice(raster);
+        out.push(if copy + 1 == pages.len() { 0x1a } else { 0x0c });
+    }
+    Ok(out)
+}
+
+/// Line count and raster lines of one label.
+fn raster(label: &Label, roll: &Roll, bitmap: &Bitmap) -> anyhow::Result<(usize, Vec<u8>)> {
     // The printer takes the label tape-width first; landscape is turned for that.
     let turned;
     let (width, height, pixels) = if label.orientation == Orientation::Landscape {
@@ -53,7 +128,6 @@ pub fn job(label: &Label, bitmap: &Bitmap, copies: u32) -> anyhow::Result<Vec<u8
         (bitmap.width as usize, bitmap.height as usize, &bitmap.pixels)
     };
     let lines = roll.lines.unwrap_or(height.max(MIN_TAPE_LINES));
-
     let mut raster = Vec::with_capacity(lines * (LINE_BYTES + 3));
     for y in 0..lines {
         let mut line = [0u8; LINE_BYTES];
@@ -69,30 +143,7 @@ pub fn job(label: &Label, bitmap: &Bitmap, copies: u32) -> anyhow::Result<Vec<u8
         raster.extend_from_slice(&[b'g', 0, LINE_BYTES as u8]);
         raster.extend_from_slice(&line);
     }
-
-    let mut out = vec![0u8; 200]; // clear any half-received command
-    out.extend_from_slice(&[0x1b, b'@']);
-    for copy in 0..copies {
-        // Print information: kind, width, length and line count. A wrong roll makes
-        // the printer stop with a blinking light instead of printing off the label.
-        let kind = if roll.lines.is_some() { 0x0B } else { 0x0A };
-        let mut flags = 0x80 | 0x40 | 0x02 | 0x04;
-        if roll.length_mm > 0 {
-            flags |= 0x08;
-        }
-        out.extend_from_slice(&[0x1b, b'i', b'z', flags, kind, roll.width_mm, roll.length_mm]);
-        out.extend_from_slice(&u32::try_from(lines)?.to_le_bytes());
-        out.extend_from_slice(&[u8::from(copy > 0), 0]);
-        out.extend_from_slice(&[0x1b, b'i', b'M', 0x40]); // auto cut
-        out.extend_from_slice(&[0x1b, b'i', b'A', 1]); // after every label
-        out.extend_from_slice(&[0x1b, b'i', b'K', 0x08]); // and at the end
-        let feed = if roll.lines.is_some() { 0 } else { TAPE_FEED_DOTS };
-        out.extend_from_slice(&[0x1b, b'i', b'd']);
-        out.extend_from_slice(&feed.to_le_bytes());
-        out.extend_from_slice(&raster);
-        out.push(if copy + 1 == copies { 0x1a } else { 0x0c });
-    }
-    Ok(out)
+    Ok((lines, raster))
 }
 
 fn rotate_cw(b: &Bitmap) -> Vec<u8> {
@@ -133,10 +184,11 @@ fn lpstat(args: &[&str]) -> String {
 
 /// Render and send to the printer. With `OPENLABELR_DRY_RUN=<file>` the raster
 /// data is written there and nothing is printed.
-pub fn print(renderer: &mut Renderer, label: &Label, copies: u32) -> anyhow::Result<String> {
+pub fn print(renderer: &mut Renderer, label: &Label, copies: u32, cut: Cut) -> anyhow::Result<String> {
     anyhow::ensure!((1..=MAX_COPIES).contains(&copies), "Anzahl muss zwischen 1 und {MAX_COPIES} liegen");
-    let bitmap = renderer.render(label)?;
-    let data = job(label, &bitmap, copies)?;
+    let bitmaps = pages(renderer, label, copies)?;
+    let each: Vec<&Bitmap> = (0..copies as usize).map(|k| &bitmaps[k.min(bitmaps.len() - 1)]).collect();
+    let data = job_pages(label, &each, cut)?;
     if let Some(path) = std::env::var_os("OPENLABELR_DRY_RUN") {
         std::fs::write(&path, &data)?;
         return Ok(format!("Probelauf: {copies} × {} nach {}", label.media, path.to_string_lossy()));
@@ -192,6 +244,53 @@ mod tests {
         assert_eq!(data.len(), 202 + 2 * page);
         assert_eq!(&data[202..215], &[0x1b, b'i', b'z', 0xCE, 0x0B, 29, 90, 0xDF, 0x03, 0, 0, 0, 0]);
         assert_eq!((data[201 + page], data[data.len() - 1]), (0x0c, 0x1a));
+    }
+
+    #[test]
+    fn numbered_copies_are_different_pages_and_plain_ones_one_page() {
+        let mut renderer = Renderer::new(std::env::temp_dir());
+        let mut label = Label::text("29x90", "Nr {nr}").unwrap();
+        label.numbering = crate::model::Numbering { start: 8, step: 1, digits: 0 };
+        let bitmaps = pages(&mut renderer, &label, 3).unwrap();
+        assert_eq!(bitmaps.len(), 3);
+        assert!(bitmaps[0].pixels != bitmaps[1].pixels && bitmaps[1].pixels != bitmaps[2].pixels, "8, 9, 10 differ");
+        let each: Vec<&Bitmap> = bitmaps.iter().collect();
+        let data = job_pages(&label, &each, Cut::Each).unwrap();
+        let page = 13 + 4 + 4 + 4 + 5 + 991 * 93 + 1;
+        assert_eq!(data.len(), 202 + 3 * page);
+        let rasters: Vec<&[u8]> = (0..3).map(|i| &data[202 + i * page + 30..202 + (i + 1) * page - 1]).collect();
+        assert!(rasters[0] != rasters[1] && rasters[1] != rasters[2]);
+        // Without {nr} one rendering serves all copies, and the bytes equal the plain job.
+        let plain = Label::text("29x90", "x").unwrap();
+        let one = pages(&mut renderer, &plain, 3).unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!(job_pages(&plain, &[&one[0]; 3], Cut::Each).unwrap(), job(&plain, &one[0], 3).unwrap());
+    }
+
+    #[test]
+    fn cutting_only_at_the_end_changes_just_the_cut_interval() {
+        let label = Label::text("29x90", "x").unwrap();
+        let bitmap = render(&label);
+        let pages = vec![&bitmap; 4];
+        let each = job_pages(&label, &pages, Cut::Each).unwrap();
+        // The default job is exactly what it always was: auto cut, after every label, and at the end.
+        assert_eq!(each, job(&label, &bitmap, 4).unwrap());
+        let find = |data: &[u8], pattern: &[u8]| data.windows(pattern.len()).filter(|w| *w == pattern).count();
+        assert_eq!(find(&each, &[0x1b, b'i', b'A', 1]), 4);
+        assert_eq!(find(&each, &[0x1b, b'i', b'M', 0x40]), 4);
+        let end = job_pages(&label, &pages, Cut::End).unwrap();
+        assert_eq!(end.len(), each.len());
+        assert_eq!(find(&end, &[0x1b, b'i', b'A', 4]), 4, "cut after the 4th label only");
+        assert_eq!(find(&end, &[0x1b, b'i', b'A', 1]), 0);
+        assert_eq!(find(&end, &[0x1b, b'i', b'K', 0x08]), 4, "cutting at the end stays on");
+        assert_eq!(find(&end, &[0x1b, b'i', b'M', 0x40]), 4, "auto cut stays on");
+        let differing: Vec<_> = each.iter().zip(&end).enumerate().filter(|(_, (a, b))| a != b).map(|(i, _)| i).collect();
+        assert_eq!(differing.len(), 4, "only the interval byte of each page differs");
+        assert!(differing.iter().all(|i| each[*i] == 1 && end[*i] == 4));
+        assert_eq!((Cut::End.every(1), Cut::End.every(99), Cut::End.every(1000), Cut::Each.every(99)), (1, 99, 255, 1));
+        // One label: both modes are the same job.
+        let one = [&bitmap];
+        assert_eq!(job_pages(&label, &one, Cut::Each).unwrap(), job_pages(&label, &one, Cut::End).unwrap());
     }
 
     #[test]

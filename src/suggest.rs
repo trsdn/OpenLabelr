@@ -1,6 +1,6 @@
 //! Finished labels for a typed line: from existing templates and built-in layouts.
 
-use crate::model::{default_font, media, Align, Kind, Label, LineStyle, Object, Orientation};
+use crate::model::{default_font, media, Align, Kind, Label, LineStyle, Object, Orientation, Symbology};
 use crate::symbols;
 
 pub struct Suggestion {
@@ -53,9 +53,34 @@ pub fn split(input: &str) -> (String, String) {
     (crate::numbers::digits(title.trim()), dated(&crate::numbers::digits(detail)))
 }
 
+/// "heute" -> {datum}, "morgen" -> {datum+1}, "in 3 Tagen" / "in 2 Wochen" -> {datum+3} / {datum+14}.
 fn dated(text: &str) -> String {
-    let words: Vec<_> = text.split(' ').map(|w| if w.eq_ignore_ascii_case("heute") { "{datum}" } else { w }).collect();
-    words.join(" ").trim().into()
+    let words: Vec<&str> = text.split(' ').collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        let w = words[i];
+        let ahead = (words.get(i + 1).and_then(|n| n.parse::<u32>().ok()), words.get(i + 2).map(|u| u.to_lowercase()));
+        if w.eq_ignore_ascii_case("heute") {
+            out.push("{datum}".into());
+        } else if w == "morgen" {
+            out.push("{datum+1}".into());
+        } else if let (true, (Some(n @ 1..=999), Some(unit))) = (w.eq_ignore_ascii_case("in"), ahead)
+            && let Some(days) = match unit.as_str() {
+                "tag" | "tagen" => Some(n),
+                "woche" | "wochen" => Some(n * 7),
+                _ => None,
+            }
+        {
+            out.push(format!("{{datum+{days}}}"));
+            i += 3;
+            continue;
+        } else {
+            out.push(w.into());
+        }
+        i += 1;
+    }
+    out.join(" ").trim().into()
 }
 
 /// Layouts for fields a model has already sorted out; `symbol` goes first.
@@ -91,7 +116,7 @@ fn styled(x: f32, y: f32, w: f32, h: f32, content: &str, bold: bool, align: Alig
         w,
         h,
         rotation: 0.0,
-        kind: Kind::Text { text: content.into(), font: default_font(), bold, italic: false, size: 24.0, auto_fit: true, align, invert, underline: false },
+        kind: Kind::Text { text: content.into(), font: default_font(), bold, italic: false, size: 24.0, auto_fit: true, align, invert, underline: false, valign: Default::default(), line_spacing: 1.0, spacing: 0.0 },
     }
 }
 
@@ -104,7 +129,7 @@ fn layouts(media_id: &str, title: &str, detail: &str, codes: &[u32]) -> anyhow::
     let length = m.page_length.is_none().then_some(w);
     let make = |source: &str, objects: Vec<Object>| Suggestion {
         source: source.into(),
-        label: Label { media: m.id.into(), orientation: Orientation::Landscape, length, objects },
+        label: Label { media: m.id.into(), orientation: Orientation::Landscape, length, numbering: Default::default(), objects },
     };
     let below = if detail.is_empty() { "{datum}" } else { detail };
     let pad = 4.0;
@@ -116,7 +141,7 @@ fn layouts(media_id: &str, title: &str, detail: &str, codes: &[u32]) -> anyhow::
         w,
         h,
         rotation: 0.0,
-        kind: Kind::Rect { stroke, radius, style, fill: false },
+        kind: Kind::Rect { stroke, radius, style, fill: false, shape: Default::default() },
     };
     let symbol = |x: f32, size: f32, code: u32| Object {
         x,
@@ -248,6 +273,67 @@ fn from_templates(input: &str, templates: &[(String, Label)]) -> Vec<Suggestion>
     out
 }
 
+/// The first web address of the text (`http://`, `https://` or `www.`, the latter as https)
+/// and the text without it.
+fn find_url(input: &str) -> Option<(String, String)> {
+    let word = input.split_whitespace().find(|w| {
+        let w = w.to_lowercase();
+        w.starts_with("http://") || w.starts_with("https://") || w.starts_with("www.")
+    })?;
+    let url = word.trim_end_matches(['.', ',', ';', ':', ')']);
+    let full = if url.to_lowercase().starts_with("www.") { format!("https://{url}") } else { url.to_string() };
+    let rest = input.replacen(url, "", 1).lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n");
+    Some((full, rest))
+}
+
+/// A QR code of the web address in the typed text, left or right, with the remaining text beside it.
+fn qr_layouts(input: &str, media_id: &str) -> Vec<Suggestion> {
+    let (Some((url, rest)), Ok(m)) = (find_url(input), media(media_id)) else { return Vec::new() };
+    let (mut title, detail) = split(&rest);
+    if title.is_empty() {
+        title = url.trim_start_matches("https://").trim_start_matches("http://").trim_end_matches('/').into();
+    }
+    let (h, pad) = (m.cross(), 4.0);
+    let longest = title.chars().count().max(detail.chars().count()) as f32;
+    let w = m.long().unwrap_or((longest * h * 0.34 + (h - 8.0) + 6.0 * pad).clamp(110.0, 600.0));
+    let length = m.page_length.is_none().then_some(w);
+    let wrap = |source: &str, objects: Vec<Object>| Suggestion {
+        source: source.into(),
+        label: Label { media: m.id.into(), orientation: Orientation::Landscape, length, numbering: Default::default(), objects },
+    };
+    let qr = |x: f32, y: f32, side: f32| Object { x, y, w: side, h: side, rotation: 0.0, kind: Kind::Code { data: url.clone(), symbology: Symbology::Qr } };
+    let all = if w >= h {
+        // Wide label: code beside the text.
+        let side = h - 8.0;
+        let room = w - side - 4.0 * pad;
+        let beside = |source: &str, code_x: f32, text_x: f32, align: Align| {
+            let mut objects = vec![qr(code_x, 4.0, side)];
+            if detail.is_empty() {
+                objects.push(text(text_x, 4.0, room, h - 8.0, &title, true, align));
+            } else {
+                objects.push(text(text_x, 3.0, room, h * 0.6, &title, true, align));
+                objects.push(text(text_x, h * 0.66, room, h * 0.28, &detail, false, align));
+            }
+            wrap(source, objects)
+        };
+        vec![beside("Mit QR-Code", pad, side + 3.0 * pad, Align::Left), beside("QR-Code rechts", w - side - pad, pad, Align::Right)]
+    } else {
+        // Tall label: code above or below the text.
+        let side = (w - 8.0).min(h * 0.6);
+        let (tw, th) = (w - 2.0 * pad, h - side - 3.0 * pad);
+        let stacked = |source: &str, code_y: f32, text_y: f32| {
+            let mut objects = vec![qr((w - side) / 2.0, code_y, side)];
+            objects.push(text(pad, text_y, tw, if detail.is_empty() { th } else { th * 0.6 }, &title, true, Align::Center));
+            if !detail.is_empty() {
+                objects.push(text(pad, text_y + th * 0.64, tw, th * 0.36, &detail, false, Align::Center));
+            }
+            wrap(source, objects)
+        };
+        vec![stacked("Mit QR-Code", pad, side + 2.0 * pad), stacked("QR-Code unten", h - side - pad, pad)]
+    };
+    all.into_iter().filter(|s| s.label.validate().is_ok()).collect()
+}
+
 /// Everything that can be offered at once, without the AI.
 pub fn suggest(input: &str, media_id: &str, templates: &[(String, Label)]) -> Vec<Suggestion> {
     let (title, detail) = split(input);
@@ -255,6 +341,7 @@ pub fn suggest(input: &str, media_id: &str, templates: &[(String, Label)]) -> Ve
         return Vec::new();
     }
     let mut out = from_templates(input, templates);
+    out.extend(qr_layouts(input, media_id));
     out.extend(layouts(media_id, &title, &detail, &symbols::find(&format!("{title} {detail}"))).unwrap_or_default());
     out
 }
@@ -268,6 +355,20 @@ mod tests {
     fn splits_title_and_today() {
         assert_eq!(split("Apfelmus, heute eingekocht"), ("Apfelmus".into(), "{datum} eingekocht".into()));
         assert_eq!(split(" Kiste "), ("Kiste".into(), String::new()));
+    }
+
+    #[test]
+    fn tomorrow_and_in_n_days_become_date_fields_in_the_detail_only() {
+        assert_eq!(split("Sekt, morgen").1, "{datum+1}");
+        assert_eq!(split("Sekt, in drei Tagen").1, "{datum+3}");
+        assert_eq!(split("Joghurt, haltbar bis in 2 Wochen").1, "haltbar bis {datum+14}");
+        assert_eq!(split("Sekt, in 1 Tag fällig").1, "{datum+1} fällig");
+        // Only these exact forms, and never in the title.
+        for plain in ["Sekt, übermorgen", "Sekt, in Tagen", "Sekt, in 3 Monaten", "Sekt, in 0 Tagen", "Sekt, in 3 Tagen,", "Sekt, in x Tagen"] {
+            assert!(!split(plain).1.contains("{datum"), "{plain}");
+        }
+        assert_eq!(split("morgen"), ("morgen".into(), String::new()));
+        assert_eq!(split("Sekt, heute und morgen").1, "{datum} und {datum+1}");
     }
 
     #[test]
@@ -329,6 +430,32 @@ mod tests {
             }
         }
         assert!(suggest("  ", "29x90", &[]).is_empty());
+    }
+
+    #[test]
+    fn a_web_address_offers_qr_layouts_and_only_then() {
+        assert_eq!(find_url("Doku https://example.org/a, heute"), Some(("https://example.org/a".into(), "Doku , heute".into())));
+        assert_eq!(find_url("Info www.example.de.").map(|u| u.0), Some("https://www.example.de".into()));
+        assert!(find_url("Apfelmus, wwwx und httpd").is_none());
+        let mut renderer = Renderer::new(std::env::temp_dir());
+        for m in crate::model::MEDIA {
+            let names = |input: &str| suggest(input, m.id, &[]).into_iter().map(|s| s.source).collect::<Vec<_>>();
+            assert!(!names("Apfelmus, heute").iter().any(|n| n.contains("QR")));
+            let all = suggest("Handbuch https://example.org/handbuch", m.id, &[]);
+            let qr: Vec<_> = all.iter().filter(|s| s.source.contains("QR-Code")).collect();
+            assert_eq!(qr.len(), 2, "{}", m.id);
+            for s in qr {
+                let code = s.label.objects.iter().find(|o| matches!(o.kind, Kind::Code { .. })).unwrap();
+                assert!(matches!(&code.kind, Kind::Code { data, symbology: Symbology::Qr } if data == "https://example.org/handbuch"));
+                assert!(s.label.objects.iter().any(|o| matches!(&o.kind, Kind::Text { text, .. } if text == "Handbuch")));
+                renderer.render(&s.label).unwrap();
+            }
+            let at: Vec<f32> = all.iter().filter(|s| s.source.contains("QR-Code")).map(|s| if m.long().is_none_or(|l| l >= m.cross()) { s.label.objects[0].x } else { s.label.objects[0].y }).collect();
+            assert!(at[0] < at[1], "left or top first, then right or bottom");
+        }
+        // A bare address is shown as text beside its code.
+        let bare = suggest("https://example.org", "29x90", &[]);
+        assert!(matches!(&bare.iter().find(|s| s.source == "Mit QR-Code").unwrap().label.objects[1].kind, Kind::Text { text, .. } if text == "example.org"));
     }
 
     #[test]

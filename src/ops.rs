@@ -15,6 +15,8 @@ pub struct Source {
     pub label: Option<Label>,
     pub media: Option<String>,
     pub values: BTreeMap<String, String>,
+    /// First number of `{nr}`, instead of the label's own.
+    pub start: Option<i64>,
 }
 
 /// A label showing one picture as large as the printable area allows.
@@ -44,7 +46,7 @@ pub(crate) fn picture_label(library: &Library, file: String, media_id: &str) -> 
         Orientation::Portrait => (m.cross(), long),
     };
     let length = m.page_length.is_none().then_some(long);
-    Ok(Label { media: m.id.into(), orientation, length, objects: vec![Object { x: 0.0, y: 0.0, w, h, rotation: 0.0, kind: Kind::Image { file } }] })
+    Ok(Label { media: m.id.into(), orientation, length, numbering: Default::default(), objects: vec![Object { x: 0.0, y: 0.0, w, h, rotation: 0.0, kind: Kind::image(file) }] })
 }
 
 /// Exactly one of template, text, file or label must be given.
@@ -59,7 +61,11 @@ fn finish(mut label: Label, source: &Source) -> anyhow::Result<Label> {
     for key in source.values.keys() {
         anyhow::ensure!(label.fields().contains(key), "Die Vorlage hat kein Feld „{key}“ (Felder: {})", label.fields().join(", "));
     }
-    label = label.filled(&source.values, &today());
+    // `{nr}` stays open: printing numbers each copy.
+    label = label.filled_open(&source.values, &today());
+    if let Some(start) = source.start {
+        label.numbering.start = start;
+    }
     label.validate()?;
     Ok(label)
 }
@@ -150,6 +156,18 @@ mod tests {
         assert!(select_page(three.clone(), Some(4)).is_err());
         assert!(select_page(three.clone(), Some(0)).is_err());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn numbering_stays_open_until_printing_and_start_can_be_overridden() {
+        let lib = Library::new(std::env::temp_dir().join("ol-ops-nr"));
+        let mut label = Label::text("29x90", "Nr {nr} vom {datum}").unwrap();
+        label.numbering.digits = 3;
+        let source = Source { label: Some(label), start: Some(40), ..Default::default() };
+        let resolved = resolve(&lib, &source).unwrap();
+        assert_eq!(resolved.numbering.start, 40);
+        assert!(matches!(&resolved.objects[0].kind, Kind::Text { text, .. } if text.starts_with("Nr {nr} vom ") && !text.contains("{datum}")));
+        assert!(matches!(&resolved.numbered(1).objects[0].kind, Kind::Text { text, .. } if text.starts_with("Nr 041 vom ")));
     }
 
     #[test]

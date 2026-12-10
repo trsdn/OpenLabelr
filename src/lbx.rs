@@ -124,6 +124,9 @@ pub fn import(path: &Path, library: &Library, has_font: &dyn Fn(&str) -> bool) -
                     align,
                     invert: false,
                     underline: false,
+                    valign: Default::default(),
+                    line_spacing: 1.0,
+                    spacing: 0.0,
                 }
             }
             "image" => {
@@ -133,7 +136,7 @@ pub fn import(path: &Path, library: &Library, has_font: &dyn Fn(&str) -> bool) -
                 };
                 let ext = Path::new(inner).extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_else(|| "png".into());
                 match read_entry(&mut zip, inner).and_then(|bytes| library.add_image_bytes(&bytes, &ext)) {
-                    Ok(file) => Kind::Image { file },
+                    Ok(file) => Kind::image(file),
                     Err(e) => {
                         warn(format!("Bild „{inner}“ übersprungen: {e}"));
                         continue;
@@ -164,13 +167,13 @@ pub fn import(path: &Path, library: &Library, has_font: &dyn Fn(&str) -> bool) -
             }
             "frame" => {
                 warn("Rahmenmuster als einfacher Rahmen übernommen".into());
-                Kind::Rect { stroke: 1.5, radius: 3.0, style: pen_style(style), fill: false }
+                Kind::Rect { stroke: 1.5, radius: 3.0, style: pen_style(style), fill: false, shape: Default::default() }
             }
             // Only plain outlines: whether a pattern brush fills the shape is not known.
             "rect" if brush_is_null(style) && pen_style_name(style).is_some_and(|n| n != "NULL") => {
                 let stroke = pen_width(style);
                 let radius = child(node, "rectStyle").and_then(|r| points(r, "roundnessX")).unwrap_or(0.0).clamp(0.0, 500.0);
-                Kind::Rect { stroke, radius, style: pen_style(style), fill: false }
+                Kind::Rect { stroke, radius, style: pen_style(style), fill: false, shape: Default::default() }
             }
             "poly" if child(node, "polyStyle").and_then(|p| p.attribute("shape")) == Some("LINE") && w.min(h) <= 2.0 && pen_style_name(style).is_some_and(|n| n != "NULL") => {
                 // Straight horizontal or vertical line: give its hairline box a usable thickness.
@@ -206,7 +209,7 @@ pub fn import(path: &Path, library: &Library, has_font: &dyn Fn(&str) -> bool) -
             kind,
         });
     }
-    let label = Label { media: id.into(), orientation, length, objects };
+    let label = Label { media: id.into(), orientation, length, numbering: Default::default(), objects };
     label.validate()?;
     Ok(Imported { label, warnings })
 }
@@ -248,7 +251,7 @@ Mus</pt:data></text:text>
         let kinds: Vec<_> = got.label.objects.iter().map(|o| o.kind.clone()).collect();
         assert_eq!(kinds.len(), 3, "the pattern-filled rect is skipped: {:?}", got.warnings);
         assert!(matches!(kinds[0], Kind::Rect { style: LineStyle::Dashed, .. }));
-        assert!(matches!(kinds[1], Kind::Rect { stroke, radius, style: LineStyle::Solid, fill: false } if stroke == 2.0 && radius == 4.0));
+        assert!(matches!(kinds[1], Kind::Rect { stroke, radius, style: LineStyle::Solid, fill: false, .. } if stroke == 2.0 && radius == 4.0));
         assert!(matches!(kinds[2], Kind::Line { stroke, style: LineStyle::Dashed } if stroke == 1.0));
         let line = &got.label.objects[2];
         assert!(line.h > line.w && (line.w - 4.0).abs() < 0.01, "{}x{}", line.w, line.h);

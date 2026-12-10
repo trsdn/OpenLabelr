@@ -68,6 +68,14 @@ Zwei KI-Quellen ergänzen die Vorschläge: **Apple Intelligence** auf dem Mac (o
 OpenAI-kompatibler Endpunkt (eigene Entwürfe, „Ändern lassen“). In der CLI:
 `openlabelr generate "…" --apple`.
 
+Im Bereich „Anpassen“ legt **+ Code** einen QR-Code an (Inhalt, Art: QR-Code / Code 128 / EAN-13; Fehler stehen rot unter dem Feld). Enthält die getippte Zeile eine Web-Adresse (`http`, `https`, `www.`), schlägt die App „Mit QR-Code“ vor.
+
+Bei einem Text erscheint unter „Anpassen“ **Feld einfügen** (Datum, Datum + 30 Tage, Uhrzeit, Laufende Nummer, Jahr,
+Kalenderwoche); enthält das Etikett `{nr}`, steht neben „Anzahl“ der Block „Nummerierung“ (Start, Schritt, Stellen).
+Beim Diktieren werden „morgen“ und „in 3 Tagen/Wochen“ im Zusatz zu `{datum+1}` bzw. `{datum+3}`/`{datum+14}`.
+
+Bei einem Bild bietet „Anpassen“ **Darstellung** (Automatisch / Strichzeichnung / Foto) und **Invertieren**; unter „Anpassen“ stellen „Nach vorn“ und „Nach hinten“ die Stapelreihenfolge ein.
+
 Vorlage links anklicken, tippen (der Text ist markiert), **Enter** druckt (nach dem Countdown),
 **Shift+Enter** macht eine neue Zeile. `{datum}` wird zum heutigen
 Datum, `{inhalt}` und andere Namen werden zu Eingabefeldern.
@@ -80,6 +88,8 @@ Die Programmdatei liegt in `dist/OpenLabelr.app/Contents/MacOS/openlabelr`.
 openlabelr list
 openlabelr print Gläser --copies 6
 openlabelr print --text "Apfelmus {datum}" --media 29x90
+openlabelr print Gläser --copies 6 --cut end   # Schnitt erst nach dem letzten Etikett
+openlabelr print --text "Kiste {nr}" --copies 10 --start 21   # Kiste 21 … Kiste 30
 openlabelr print --file marke.pdf              # jede Seite ein Etikett
 openlabelr print --file marke.pdf --page 2     # nur Seite 2
 openlabelr render Gläser --out vorschau.png
@@ -91,6 +101,21 @@ openlabelr config --ai-key-stdin        # Schlüssel landet im Schlüsselbund
 openlabelr generate "Gläser-Etikett Apfelmus, heute eingekocht" --save Apfelmus
 openlabelr status
 ```
+
+Platzhalter, die das Programm selbst füllt: `{datum}` (heute, TT.MM.JJJJ), `{datum+30}` / `{datum-7}`
+(heute plus/minus Tage), `{zeit}` (HH:MM), `{jahr}`, `{monat}` (zweistellig), `{kw}` (ISO-Kalenderwoche)
+und `{nr}`, die laufende Nummer: Jede gedruckte Kopie bekommt die nächste Nummer (`start`, `start + step`, …;
+Vorschau: die erste). Alle anderen Namen werden Eingabefelder. Mit `--start N` (CLI, MCP: `start`) beginnt die
+Zählung bei N statt beim `start` des Etiketts. Im Serienmodus der App (jede Zeile ein Etikett) zählt `{nr}` über
+alle gedruckten Etiketten weiter: erste Zeile = Nummern `start …`, zweite Zeile setzt danach fort. Nach einem
+erfolgreichen Druck in der App rückt `start` auf die nächste freie Nummer vor. `reprint` druckt dieselben Nummern
+noch einmal (der Verlauf speichert `start`).
+
+Schneiden: Standard ist ein Schnitt nach jedem Etikett (`--cut each`). `--cut end` (MCP: `cut: "end"`, App: Auswahl
+neben „Anzahl“ ab 2 Stück) schneidet erst nach dem letzten Etikett des Auftrags: Der Druckauftrag sendet dann
+`ESC i A n` mit n = Anzahl der Etiketten im Auftrag (höchstens 255) statt 1; Auto-Schnitt und Schnitt am Ende
+bleiben an. Das ließ sich nur am Befehlscode prüfen, nicht an einem echten Druck (und ob der QL-700 `ESC i A`
+beachtet, ist nicht belegt). Der Verlauf merkt sich die Einstellung für `reprint`.
 
 Medien: `29x90`, `62x100`, `62x29`, `29` (Endlos), `62` (Endlos).
 `OPENLABELR_DRY_RUN=datei.prn` schreibt die Rasterdaten, statt zu drucken.
@@ -128,13 +153,18 @@ Uhrzeigersinn) und je nach Typ:
 
 | `type` | Eigenschaften (Standard) |
 | --- | --- |
-| `text` | `text`, `font` ("Helvetica"), `bold`, `italic`, `size`, `auto_fit` (true), `align` (`left`/`center`/`right`), `invert` (false: weiße Schrift auf schwarzem Kasten, Ecken 3 pt), `underline` (false) |
-| `rect` | `stroke` (1.5, 0.5–8 pt), `radius` (0), `style` (`solid`/`dashed`/`dotted`/`double`, Standard `solid`), `fill` (false; true = schwarze Fläche) |
+| `text` | `text`, `font` ("Helvetica"), `bold`, `italic`, `size`, `auto_fit` (true), `align` (`left`/`center`/`right`), `invert` (false: weiße Schrift auf schwarzem Kasten, Ecken 3 pt), `underline` (false), `valign` (`top`/`middle`/`bottom`, Standard `middle`: der Textblock sitzt mittig im Kasten), `line_spacing` (1.0, 0.7–2.0; Faktor auf die Zeilenhöhe), `spacing` (0 pt, -1 bis 10; Abstand zwischen den Buchstaben); alles gilt auch mit `auto_fit` |
+| `rect` | `stroke` (1.5, 0.5–8 pt), `radius` (0), `style` (`solid`/`dashed`/`dotted`/`double`, Standard `solid`), `fill` (false; true = schwarze Fläche), `shape` (`rect` Standard oder `ellipse`; die Ellipse füllt den Kasten, ignoriert `radius`, Kreis = `w` gleich `h`; `solid` und `double` sind exakt, `dashed` und `dotted` gleichmäßig um den Umfang verteilt) |
 | `line` | `stroke` (1.5, 0.5–8 pt), `style` wie bei `rect`; gerade Linie mittig im Kasten, waagerecht wenn `w >= h`, sonst senkrecht |
+| `code` | `data` (Platzhalter erlaubt), `symbology` (`qr` Standard, `code128`, `ean13`); Module sind ganze Druckpunkte (300 dpi), so groß wie der Kasten erlaubt, mittig; Ruhezone im Kasten (QR 4 Module rundum, Strichcodes 10 Module links und rechts); Strichcodes füllen die Kastenhöhe, kein Klartext (dafür ein eigenes `text`). EAN-13: 12 oder 13 Ziffern, Prüfziffer wird ergänzt bzw. geprüft; Code 128: druckbares ASCII; QR: höchstens 500 Byte. Passt der Code nicht (kleiner als 1 Punkt je Modul), meldet das Etikett „Code passt nicht in den Kasten“ |
 | `symbol` | `font`, `code` |
-| `image` | `file` (aus `images/`) |
+| `image` | `file` (aus `images/`), `mode` (`auto` Standard: Strichzeichnungen hart geschwellt, Fotos gerastert; `line` immer hart, `photo` immer gerastert), `invert` (false; Schwarz und Weiß vertauscht). Die KI kann keine Bilder anlegen; vorhandene Bilder bleiben bei „Ändern lassen“ mit allen Einstellungen unverändert |
 
 `double` ist dreimal so dick wie `stroke` (zwei Linien mit einer Linienstärke Abstand).
+Auf Etikettebene gibt es `numbering` für `{nr}`: `{"start":1,"step":1,"digits":0}` (`digits` = Nullen
+vorne, 0–12; `step` nicht 0). Fehlt es, gilt `start` 1, `step` 1, ohne Nullen.
+Die Reihenfolge in `objects` ist die Stapelreihenfolge: spätere Objekte liegen über früheren (in der App:
+„Nach vorn“ / „Nach hinten“ unter „Anpassen“).
 Fehlende Eigenschaften nehmen den Standardwert, ältere Vorlagen laden unverändert; die neuen
 Eigenschaften werden nur gespeichert, wenn sie vom Standard abweichen.
 

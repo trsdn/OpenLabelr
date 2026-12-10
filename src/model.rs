@@ -1,6 +1,7 @@
 //! Label model. All coordinates are points (1/72 inch) inside the printable area,
 //! with the label seen the way it is read (landscape = tape runs left to right).
 
+use chrono::Datelike;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -72,6 +73,67 @@ pub enum LineStyle {
     Double,
 }
 
+/// Kind of a printed code.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Symbology {
+    #[default]
+    Qr,
+    Code128,
+    Ean13,
+}
+
+/// Where text sits in its box.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum VAlign {
+    Top,
+    #[default]
+    Middle,
+    Bottom,
+}
+
+/// Outline of a frame.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Shape {
+    #[default]
+    Rect,
+    Ellipse,
+}
+
+/// How a picture becomes black and white.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ImageMode {
+    /// Line art gets a clean threshold, anything with mid greys is dithered.
+    #[default]
+    Auto,
+    Line,
+    Photo,
+}
+
+fn is_auto_mode(m: &ImageMode) -> bool {
+    *m == ImageMode::Auto
+}
+fn is_rect(s: &Shape) -> bool {
+    *s == Shape::Rect
+}
+fn is_middle(v: &VAlign) -> bool {
+    *v == VAlign::Middle
+}
+fn is_one(v: &f32) -> bool {
+    *v == 1.0
+}
+fn is_zero(v: &f32) -> bool {
+    *v == 0.0
+}
+fn one_f() -> f32 {
+    1.0
+}
+fn is_qr(s: &Symbology) -> bool {
+    *s == Symbology::Qr
+}
 fn is_solid(s: &LineStyle) -> bool {
     *s == LineStyle::Solid
 }
@@ -102,9 +164,25 @@ pub enum Kind {
         invert: bool,
         #[serde(default, skip_serializing_if = "is_false")]
         underline: bool,
+        /// Vertical position of the text block in the box.
+        #[serde(default, skip_serializing_if = "is_middle")]
+        valign: VAlign,
+        /// Line height factor, 0.7–2.0.
+        #[serde(default = "one_f", skip_serializing_if = "is_one")]
+        line_spacing: f32,
+        /// Extra space between letters in points, -1 to 10.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        spacing: f32,
     },
     /// `file` is relative to the library's image folder, or an absolute path.
-    Image { file: String },
+    Image {
+        file: String,
+        #[serde(default, skip_serializing_if = "is_auto_mode")]
+        mode: ImageMode,
+        /// Black and white swapped.
+        #[serde(default, skip_serializing_if = "is_false")]
+        invert: bool,
+    },
     Rect {
         #[serde(default = "default_stroke")]
         stroke: f32,
@@ -115,6 +193,9 @@ pub enum Kind {
         /// Filled black instead of an outline.
         #[serde(default, skip_serializing_if = "is_false")]
         fill: bool,
+        /// `ellipse` ignores `radius`; a circle is an ellipse with `w == h`.
+        #[serde(default, skip_serializing_if = "is_rect")]
+        shape: Shape,
     },
     /// A straight line along the longer side of the box, centred in it.
     Line {
@@ -125,12 +206,22 @@ pub enum Kind {
     },
     /// One glyph of a symbol font.
     Symbol { font: String, code: u32 },
+    /// A QR code or barcode; `data` takes the same placeholders as text.
+    Code {
+        data: String,
+        #[serde(default, skip_serializing_if = "is_qr")]
+        symbology: Symbology,
+    },
 }
 
 impl Kind {
+    pub fn image(file: String) -> Kind {
+        Kind::Image { file, mode: ImageMode::Auto, invert: false }
+    }
+
     /// A plain outline frame.
     pub fn rect(stroke: f32, radius: f32) -> Kind {
-        Kind::Rect { stroke, radius, style: LineStyle::Solid, fill: false }
+        Kind::Rect { stroke, radius, style: LineStyle::Solid, fill: false, shape: Shape::Rect }
     }
 }
 
@@ -160,6 +251,31 @@ pub struct Object {
     pub kind: Kind,
 }
 
+/// How `{nr}` counts over the printed labels.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
+pub struct Numbering {
+    #[serde(default = "one")]
+    pub start: i64,
+    #[serde(default = "one")]
+    pub step: i64,
+    /// Zero padding; 0 = none.
+    #[serde(default)]
+    pub digits: u8,
+}
+
+impl Default for Numbering {
+    fn default() -> Self {
+        Numbering { start: 1, step: 1, digits: 0 }
+    }
+}
+
+fn one() -> i64 {
+    1
+}
+fn is_default<T: Default + PartialEq>(v: &T) -> bool {
+    *v == T::default()
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct Label {
     pub media: String,
@@ -168,6 +284,8 @@ pub struct Label {
     /// Fixed printable length of continuous tape; `None` follows the content.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub length: Option<f32>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub numbering: Numbering,
     pub objects: Vec<Object>,
 }
 
@@ -180,6 +298,7 @@ impl Label {
             media: m.id.into(),
             orientation: Orientation::Landscape,
             length: None,
+            numbering: Numbering::default(),
             objects: vec![Object {
                 x: 0.0,
                 y: 0.0,
@@ -196,6 +315,9 @@ impl Label {
                     align: Align::Center,
                     invert: false,
                     underline: false,
+                    valign: VAlign::Middle,
+                    line_spacing: 1.0,
+                    spacing: 0.0,
                 },
             }],
         })
@@ -213,67 +335,158 @@ impl Label {
                     anyhow::ensure!((0.0..=500.0).contains(&radius), "Eckenradius außerhalb 0–500 pt");
                 }
                 Kind::Line { stroke, .. } => anyhow::ensure!((0.5..=8.0).contains(&stroke), "Linienstärke außerhalb 0,5–8 pt"),
+                Kind::Text { line_spacing, spacing, .. } => {
+                    anyhow::ensure!((0.7..=2.0).contains(&line_spacing), "Zeilenabstand außerhalb 0,7–2,0");
+                    anyhow::ensure!((-1.0..=10.0).contains(&spacing), "Zeichenabstand außerhalb -1 bis 10 pt");
+                }
+                Kind::Code { ref data, symbology } if placeholders(data).is_empty() => {
+                    if let Some(problem) = crate::code::problem(data, symbology, o.w, o.h) {
+                        anyhow::bail!("{problem}");
+                    }
+                }
                 _ => {}
             }
         }
+        let n = &self.numbering;
+        anyhow::ensure!(n.start.abs() <= 1_000_000_000 && n.step != 0 && n.step.abs() <= 1_000_000, "Nummerierung: Start höchstens ±1 Mrd., Schritt 1 bis 1 Mio. (nicht 0)");
+        anyhow::ensure!(n.digits <= 12, "Nummerierung: höchstens 12 Stellen");
         if let Some(l) = self.length {
             anyhow::ensure!(l.is_finite() && (20.0..=2800.0).contains(&l), "Länge außerhalb 20–2800 pt");
         }
         Ok(())
     }
 
-    /// Names of the `{placeholders}` the user can fill in (`{datum}` is automatic).
+    /// Names of the `{placeholders}` the user can fill in (`{datum}`, `{nr}` and the like are automatic).
     pub fn fields(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
-        for o in &self.objects {
-            if let Kind::Text { text, .. } = &o.kind {
-                for name in placeholders(text) {
-                    if name != "datum" && !out.contains(&name) {
-                        out.push(name);
-                    }
+        for text in self.texts() {
+            for name in placeholders(text) {
+                if !is_auto(&name) && !out.contains(&name) {
+                    out.push(name);
                 }
             }
         }
         out
     }
 
-    /// Copy with placeholders replaced. Unfilled fields stay visible as `{name}`.
-    pub fn filled(&self, values: &BTreeMap<String, String>, today: &str) -> Label {
+    /// Every text that takes placeholders: text objects and code content.
+    fn texts(&self) -> impl Iterator<Item = &String> {
+        self.objects.iter().filter_map(|o| match &o.kind {
+            Kind::Text { text, .. } => Some(text),
+            Kind::Code { data, .. } => Some(data),
+            _ => None,
+        })
+    }
+
+    /// True when a text contains `{nr}`.
+    pub fn uses_nr(&self) -> bool {
+        self.texts().any(|t| placeholders(t).iter().any(|n| n == "nr"))
+    }
+
+    fn map_texts(&self, f: impl Fn(&str) -> String) -> Label {
         let mut label = self.clone();
         for o in &mut label.objects {
-            if let Kind::Text { text, .. } = &mut o.kind {
-                *text = fill(text, values, today);
+            if let Kind::Text { text, .. } | Kind::Code { data: text, .. } = &mut o.kind {
+                *text = f(text);
             }
         }
         label
     }
+
+    /// Copy with placeholders replaced, `{nr}` by the first number. Unfilled fields stay visible as `{name}`.
+    pub fn filled(&self, values: &BTreeMap<String, String>, today: &str) -> Label {
+        let first = self.numbering.format(0);
+        self.map_texts(|t| fill(t, values, Some(today), Some(&first)))
+    }
+
+    /// Like `filled`, but `{nr}` stays for `numbered`, so each printed copy gets its own number.
+    pub fn filled_open(&self, values: &BTreeMap<String, String>, today: &str) -> Label {
+        self.map_texts(|t| fill(t, values, Some(today), None))
+    }
+
+    /// Copy with `{nr}` replaced by the number of printed copy `index` (0 = first); the rest stays.
+    pub fn numbered(&self, index: u32) -> Label {
+        let nr = self.numbering.format(index);
+        self.map_texts(|t| fill(t, &BTreeMap::new(), None, Some(&nr)))
+    }
+}
+
+impl Numbering {
+    /// The number of printed copy `index`, zero padded.
+    pub fn format(&self, index: u32) -> String {
+        let n = self.start.saturating_add(self.step.saturating_mul(index as i64));
+        format!("{n:0width$}", width = self.digits as usize)
+    }
+}
+
+/// `{datum}` is 0 days, `{datum+30}` 30, `{datum-7}` -7.
+fn day_offset(name: &str) -> Option<i64> {
+    let rest = name.strip_prefix("datum")?;
+    if rest.is_empty() {
+        return Some(0);
+    }
+    let (sign, digits) = (rest.chars().next()?, &rest[1..]);
+    let n: i64 = digits.parse().ok().filter(|_| digits.len() <= 4 && digits.chars().all(|c| c.is_ascii_digit()))?;
+    match sign {
+        '+' => Some(n),
+        '-' => Some(-n),
+        _ => None,
+    }
+}
+
+/// Placeholders the program fills itself.
+fn is_auto(name: &str) -> bool {
+    day_offset(name).is_some() || matches!(name, "zeit" | "jahr" | "monat" | "kw" | "nr")
 }
 
 fn placeholders(text: &str) -> Vec<String> {
     text.split('{')
         .skip(1)
         .filter_map(|rest| rest.split_once('}').map(|(name, _)| name.to_string()))
-        .filter(|n| !n.is_empty() && n.chars().all(|c| c.is_alphanumeric() || c == '_'))
+        .filter(|n| !n.is_empty() && (n.chars().all(|c| c.is_alphanumeric() || c == '_') || is_auto(n)))
         .collect()
 }
 
-fn fill(text: &str, values: &BTreeMap<String, String>, today: &str) -> String {
+/// The value of an automatic placeholder; `None` when it cannot be told (no date given, or not automatic).
+fn auto_value(name: &str, today: Option<&str>, nr: Option<&str>) -> Option<String> {
+    if name == "nr" {
+        return nr.map(str::to_string);
+    }
+    if name == "zeit" {
+        return today.map(|_| chrono::Local::now().format("%H:%M").to_string());
+    }
+    let date = chrono::NaiveDate::parse_from_str(today?, "%d.%m.%Y").ok()?;
+    match name {
+        "jahr" => Some(date.format("%Y").to_string()),
+        "monat" => Some(date.format("%m").to_string()),
+        "kw" => Some(date.iso_week().week().to_string()),
+        _ => Some(date.checked_add_signed(chrono::Duration::try_days(day_offset(name)?)?)?.format("%d.%m.%Y").to_string()),
+    }
+}
+
+fn fill(text: &str, values: &BTreeMap<String, String>, today: Option<&str>, nr: Option<&str>) -> String {
     let mut out = String::new();
     let mut rest = text;
     // Single pass, so braces inside a value are never expanded again.
     while let Some(start) = rest.find('{') {
         out.push_str(&rest[..start]);
         let tail = &rest[start + 1..];
-        match tail.split_once('}') {
-            Some((name, after)) if name == "datum" => {
-                out.push_str(today);
+        let found = tail.split_once('}').and_then(|(name, after)| {
+            let value = if name == "datum" {
+                today.map(str::to_string)
+            } else if is_auto(name) {
+                auto_value(name, today, nr)
+            } else {
+                values.get(name).cloned()
+            };
+            value.map(|v| (v, after))
+        });
+        match found {
+            Some((value, after)) => {
+                out.push_str(&value);
                 rest = after;
             }
-            Some((name, after)) if values.contains_key(name) => {
-                out.push_str(&values[name]);
-                rest = after;
-            }
-            _ => {
+            None => {
                 out.push('{');
                 rest = tail;
             }
@@ -300,7 +513,7 @@ mod tests {
     #[test]
     fn filling_is_single_pass_and_keeps_unknown() {
         let values = BTreeMap::from([("a".to_string(), "{datum}".to_string())]);
-        assert_eq!(fill("{a} {datum} {b} {", &values, "1.1."), "{datum} 1.1. {b} {");
+        assert_eq!(fill("{a} {datum} {b} {", &values, Some("1.1."), None), "{datum} 1.1. {b} {");
     }
 
     #[test]
@@ -334,6 +547,134 @@ mod tests {
             let j = format!(r#"{{"media":"62","objects":[{{"x":0,"y":0,"w":9,"h":9,{}}}]}}"#, &bad[1..bad.len() - 1]);
             assert!(serde_json::from_str::<Label>(&j).unwrap().validate().is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn codes_roundtrip_stay_compact_and_validate_in_german() {
+        let json = r#"{"media":"29x90","objects":[{"type":"code","x":0,"y":0,"w":60,"h":60,"data":"https://example.org"},
+            {"type":"code","x":0,"y":0,"w":200,"h":40,"data":"4006381333931","symbology":"ean13"}]}"#;
+        let l: Label = serde_json::from_str(json).unwrap();
+        l.validate().unwrap();
+        assert!(matches!(&l.objects[0].kind, Kind::Code { symbology: Symbology::Qr, .. }));
+        let out = serde_json::to_string(&l).unwrap();
+        assert_eq!(out.matches("symbology").count(), 1, "{out}");
+        assert_eq!(l, serde_json::from_str(&out).unwrap());
+        let bad = |kind: &str| {
+            let j = format!(r#"{{"media":"29x90","objects":[{{"type":"code","x":0,"y":0,{kind}}}]}}"#);
+            serde_json::from_str::<Label>(&j).unwrap().validate().unwrap_err().to_string()
+        };
+        assert!(bad(r#""w":200,"h":40,"data":"12345","symbology":"ean13""#).contains("EAN-13"));
+        assert!(bad(r#""w":200,"h":40,"data":"4006381333932","symbology":"ean13""#).contains("Prüfziffer"));
+        assert!(bad(r#""w":200,"h":40,"data":"Größe","symbology":"code128""#).contains("ASCII"));
+        assert!(bad(&format!(r#""w":60,"h":60,"data":"{}""#, "x".repeat(501))).contains("zu lang"));
+        assert!(bad(r#""w":5,"h":5,"data":"https://example.org""#).contains("Code passt nicht in den Kasten"));
+        // Placeholders are only known once filled.
+        let open = r#"{"media":"29x90","objects":[{"type":"code","x":0,"y":0,"w":200,"h":40,"data":"{nummer}","symbology":"ean13"}]}"#;
+        let l: Label = serde_json::from_str(open).unwrap();
+        l.validate().unwrap();
+        assert_eq!(l.fields(), ["nummer"]);
+        let values = BTreeMap::from([("nummer".to_string(), "4006381333931".to_string())]);
+        assert!(matches!(&l.filled(&values, "1.1.2026").objects[0].kind, Kind::Code { data, .. } if data == "4006381333931"));
+    }
+
+    #[test]
+    fn automatic_fields_count_days_and_roll_over() {
+        let none = BTreeMap::new();
+        let f = |text: &str, today: &str| fill(text, &none, Some(today), None);
+        assert_eq!(f("{datum+1}", "31.12.2025"), "01.01.2026");
+        assert_eq!(f("{datum+30}|{datum-7}", "15.03.2026"), "14.04.2026|08.03.2026");
+        assert_eq!(f("{datum+2}", "28.02.2024"), "01.03.2024", "leap year");
+        assert_eq!(f("{datum-1}", "01.03.2025"), "28.02.2025");
+        assert_eq!(f("{datum+365}", "10.12.2026"), "10.12.2027");
+        assert_eq!(f("{jahr} {monat} {kw}", "05.03.2026"), "2026 03 10");
+        assert_eq!(f("{kw}", "29.12.2025"), "1", "ISO week of the next year");
+        assert_eq!(f("{kw}", "01.01.2021"), "53");
+        let time = f("um {zeit}", "05.03.2026");
+        let (head, clock) = time.split_at(3);
+        assert_eq!(head, "um ");
+        assert!(clock.len() == 5 && clock.as_bytes()[2] == b':' && clock.chars().filter(|c| c.is_ascii_digit()).count() == 4, "{clock}");
+        // Odd forms stay as typed; without a date nothing is guessed.
+        assert_eq!(f("{datum+}{datum*3}{datum+99999}{Datum}", "05.03.2026"), "{datum+}{datum*3}{datum+99999}{Datum}");
+        assert_eq!(fill("{datum+1} {jahr}", &none, None, None), "{datum+1} {jahr}");
+        let l = Label::text("29x90", "{inhalt} {datum+30} {zeit} {nr} {jahr} {monat} {kw} {datum-7} {wer}").unwrap();
+        assert_eq!(l.fields(), ["inhalt", "wer"]);
+        assert!(l.uses_nr() && !Label::text("29x90", "{datum}").unwrap().uses_nr());
+    }
+
+    #[test]
+    fn numbers_count_per_copy_and_old_labels_are_unaffected() {
+        let n = Numbering { start: 7, step: 3, digits: 4 };
+        assert_eq!((n.format(0), n.format(2)), ("0007".to_string(), "0013".to_string()));
+        assert_eq!(Numbering { start: 1, step: 1, digits: 0 }.format(11), "12");
+        assert_eq!(Numbering { start: 5, step: -2, digits: 0 }.format(3), "-1");
+        let mut l = Label::text("29x90", "Nr {nr}/{datum}").unwrap();
+        l.numbering = n;
+        let values = BTreeMap::new();
+        assert!(matches!(&l.filled(&values, "1.2.2026").objects[0].kind, Kind::Text { text, .. } if text == "Nr 0007/1.2.2026"));
+        let open = l.filled_open(&values, "1.2.2026");
+        assert!(matches!(&open.objects[0].kind, Kind::Text { text, .. } if text == "Nr {nr}/1.2.2026"));
+        assert!(matches!(&open.numbered(2).objects[0].kind, Kind::Text { text, .. } if text == "Nr 0013/1.2.2026"));
+        // A date in a value is not expanded in the second pass.
+        let tricky = BTreeMap::from([("a".to_string(), "{datum+1}".to_string())]);
+        let l2 = Label::text("29x90", "{a} {nr}").unwrap().filled_open(&tricky, "01.01.2026");
+        assert!(matches!(&l2.numbered(0).objects[0].kind, Kind::Text { text, .. } if text == "{datum+1} 1"));
+        // Old JSON has no numbering, saves without it, and validates the new one.
+        let old = r#"{"media":"62","objects":[{"type":"text","x":0,"y":0,"w":50,"h":20,"text":"a {datum}"}]}"#;
+        let l: Label = serde_json::from_str(old).unwrap();
+        assert_eq!(l.numbering, Numbering::default());
+        assert!(!serde_json::to_string(&l).unwrap().contains("numbering"));
+        let with: Label = serde_json::from_str(&old.replace(r#""objects""#, r#""numbering":{"start":100,"digits":3},"objects""#)).unwrap();
+        assert_eq!(with.numbering, Numbering { start: 100, step: 1, digits: 3 });
+        assert!(serde_json::to_string(&with).unwrap().contains(r#""numbering":{"start":100,"step":1,"digits":3}"#));
+        for bad in [r#"{"step":0}"#, r#"{"digits":13}"#, r#"{"start":2000000000}"#] {
+            let j = old.replace(r#""objects""#, &format!(r#""numbering":{bad},"objects""#));
+            assert!(serde_json::from_str::<Label>(&j).unwrap().validate().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn text_layout_options_stay_compact_and_are_range_checked() {
+        let old = r#"{"media":"62","objects":[{"type":"text","x":0,"y":0,"w":50,"h":20,"text":"a"}]}"#;
+        let l: Label = serde_json::from_str(old).unwrap();
+        let out = serde_json::to_string(&l).unwrap();
+        for new in ["valign", "line_spacing", "spacing"] {
+            assert!(!out.contains(new), "{new}: {out}");
+        }
+        let json = old.replace(r#""text":"a""#, r#""text":"a","valign":"bottom","line_spacing":1.5,"spacing":2.5"#);
+        let l: Label = serde_json::from_str(&json).unwrap();
+        l.validate().unwrap();
+        assert!(matches!(&l.objects[0].kind, Kind::Text { valign: VAlign::Bottom, line_spacing, spacing, .. } if *line_spacing == 1.5 && *spacing == 2.5));
+        assert_eq!(l, serde_json::from_str(&serde_json::to_string(&l).unwrap()).unwrap());
+        for bad in [r#""line_spacing":0.5"#, r#""line_spacing":2.5"#, r#""spacing":-2"#, r#""spacing":11"#] {
+            let j = old.replace(r#""text":"a""#, &format!(r#""text":"a",{bad}"#));
+            assert!(serde_json::from_str::<Label>(&j).unwrap().validate().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn shape_is_optional_and_compact() {
+        let old = r#"{"media":"62","objects":[{"type":"rect","x":0,"y":0,"w":50,"h":20,"stroke":2}]}"#;
+        let l: Label = serde_json::from_str(old).unwrap();
+        assert!(!serde_json::to_string(&l).unwrap().contains("shape"));
+        let round = old.replace(r#""stroke":2"#, r#""stroke":2,"shape":"ellipse","style":"dashed""#);
+        let l: Label = serde_json::from_str(&round).unwrap();
+        l.validate().unwrap();
+        assert!(matches!(l.objects[0].kind, Kind::Rect { shape: Shape::Ellipse, style: LineStyle::Dashed, .. }));
+        assert_eq!(l, serde_json::from_str(&serde_json::to_string(&l).unwrap()).unwrap());
+        assert!(serde_json::from_str::<Label>(&old.replace(r#""stroke":2"#, r#""shape":"star""#)).is_err());
+    }
+
+    #[test]
+    fn image_options_are_optional_and_compact() {
+        let old = r#"{"media":"62","objects":[{"type":"image","x":0,"y":0,"w":50,"h":20,"file":"a.png"}]}"#;
+        let l: Label = serde_json::from_str(old).unwrap();
+        assert_eq!(l.objects[0].kind, Kind::image("a.png".into()));
+        let out = serde_json::to_string(&l).unwrap();
+        assert!(!out.contains("mode") && !out.contains("invert"), "{out}");
+        let json = old.replace(r#""file":"a.png""#, r#""file":"a.png","mode":"photo","invert":true"#);
+        let l: Label = serde_json::from_str(&json).unwrap();
+        assert!(matches!(&l.objects[0].kind, Kind::Image { mode: ImageMode::Photo, invert: true, .. }));
+        assert_eq!(l, serde_json::from_str(&serde_json::to_string(&l).unwrap()).unwrap());
     }
 
     #[test]

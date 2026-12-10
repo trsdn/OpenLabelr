@@ -19,19 +19,22 @@ Mit auto_fit füllt der Text seinen Kasten; ein größerer Kasten bedeutet grö�
 Erlaubte media: $IDS. Nimm $MEDIA, außer die Beschreibung verlangt ein anderes.
 
 Weitere Objekte und Eigenschaften (alles außer type, x, y, w, h ist optional):
-- text: "invert":true = weiße Schrift auf schwarzem Kasten (Kasten = x,y,w,h); "underline":true = unterstrichen; "align":"left"|"center"|"right"; "bold", "italic".
-- rect (Rahmen): {"type":"rect","x":1,"y":1,"w":…,"h":…,"stroke":2,"radius":6,"style":"solid","fill":false}. stroke 0.5–8 pt Strichstärke; radius Eckenradius, 0 = eckig; style "solid"|"dashed"|"dotted"|"double" (double ist dreimal so dick wie stroke); fill:true = schwarze Fläche.
+- text: "invert":true = weiße Schrift auf schwarzem Kasten (Kasten = x,y,w,h); "underline":true = unterstrichen; "valign":"top"|"middle"|"bottom" (Textblock im Kasten, Standard middle); "line_spacing" 0.7–2 (Standard 1); "spacing" -1–10 pt Zeichenabstand (Standard 0); "align":"left"|"center"|"right"; "bold", "italic".
+- rect (Rahmen): {"type":"rect","x":1,"y":1,"w":…,"h":…,"stroke":2,"radius":6,"style":"solid","fill":false}. stroke 0.5–8 pt Strichstärke; radius Eckenradius, 0 = eckig; style "solid"|"dashed"|"dotted"|"double" (double ist dreimal so dick wie stroke); fill:true = schwarze Fläche; "shape":"rect"|"ellipse" (Kreis: w = h; ohne radius).
 - line: {"type":"line","x":4,"y":40,"w":$TW,"h":4,"stroke":1.5,"style":"solid"} gerade Linie mittig im Kasten, waagerecht wenn w >= h, sonst senkrecht; style wie bei rect.
-Änderungswünsche: „Rahmen dicker/dünner“ = stroke ändern; „gestrichelt“/„gepunktet“/„doppelter Rahmen“ = style des rect; „runde Ecken“ = radius 6, „eckig“ = radius 0; „Rahmen weg“ = rect entfernen; „weiß auf schwarz“ = ein einziger Text mit allen Zeilen (\n), invert:true, Kasten über die ganze Fläche, kein Rahmen; „schwarzer Balken oben“ = Titel mit invert:true in voller Breite oben, Zusatz darunter; „unterstreichen“ = underline:true; „Linie zwischen Titel und Zusatz“ = line-Objekt dazwischen, Kästen so verschieben, dass nichts überlappt.
+- code: {"type":"code","x":6,"y":4,"w":56,"h":56,"data":"https://…","symbology":"qr"}: "qr" (Standard, Kasten quadratisch 45–65), "code128" (ASCII) oder "ean13" (12/13 Ziffern, etwa w 140, h 40). Kein Klartext: Zahl als eigenes Text-Objekt daneben. data nur aus der Beschreibung.
+Änderungswünsche: „Rahmen dicker/dünner“ = stroke ändern; „gestrichelt“/„gepunktet“/„doppelter Rahmen“ = style des rect; „Kreis“/„oval“/„Rahmen als Ellipse“ = shape ellipse; „Punkt“ = ellipse, fill true, w = h = 6; „runde Ecken“ = radius 6, „eckig“ = radius 0; „Rahmen weg“ = rect entfernen; „weiß auf schwarz“ = ein einziger Text mit allen Zeilen (\n), invert:true, Kasten über die ganze Fläche, kein Rahmen; „schwarzer Balken oben“ = Titel mit invert:true in voller Breite oben, Zusatz darunter; „unterstreichen“ = underline:true; „Text nach oben/unten“ = valign top/bottom; „mehr Zeilenabstand“ = line_spacing 1.4; „gesperrt“ = spacing 2; „Linie zwischen Titel und Zusatz“ = line-Objekt dazwischen, Kästen so verschieben, dass nichts überlappt.
+QR-Code mit Link = code mit data = Link, Text daneben; „WLAN-QR-Code“ = data "WIFI:T:WPA;S:<Name>;P:<Passwort>;;" nur mit genannten Angaben; „Strichcode 4012345678901“ = ean13 (sonst code128).
 
 Regeln:
 - Nur Angaben aus der Beschreibung. Nichts erfinden (keine Mengen, Daten, Haltbarkeiten, Warnungen), nichts Wichtiges weglassen.
 - Zahlen immer als Ziffern, auch wenn die Beschreibung sie ausschreibt: „sechs Flaschen“ → „6 Flaschen“, „dritter Mai“ → „3. Mai“, „zwanzig sechsundzwanzig“ → „2026“, „drei Komma fünf“ → „3,5“. „ein/eine“ als Artikel bleibt Wort. Einheiten nur abkürzen, wenn die Beschreibung es tut.
 - Wörter wie „Etikett“, „Schild“ oder „Warnschild“ beschreiben die Art und werden nicht gedruckt.
-- „heute“ wird zu {datum}. Sonst kein Datum.
+- Platzhalter: „heute“ → {datum}, „morgen“ → {datum+1}, „in 3 Tagen“ → {datum+3}, „haltbar bis in einem Jahr“ → „haltbar bis {datum+365}“; {zeit} = Uhrzeit, {jahr}, {monat}, {kw}; „durchnummerieren“ → {nr} (zählt je Etikett hoch; optional am Etikett "numbering":{"start":1,"step":1,"digits":3}). Sonst kein Datum, keine Nummer.
 - Zusammengesetzte Wörter nicht trennen. Deutsche Rechtschreibung.
 - Der Titel ist deutlich am größten; höchstens drei Textgrößen; Kästen mindestens 14 hoch.
 - Kästen und Symbole überlappen einander nicht und halten 4 Punkt Abstand; in einem Rahmen mindestens 8 Punkt vom Rand (doppelt: 12).
+- Spätere Objekte liegen über früheren (Flächen zuerst, Text danach).
 - Rahmen und Linien mindestens 1,5 stark. Keine Linien durch Text. Keine Bilder, kein Grau."#;
 
 fn system_prompt(media_id: &str) -> anyhow::Result<String> {
@@ -189,6 +192,43 @@ mod tests {
     }
 
     #[test]
+    fn refine_passes_pictures_through_with_all_their_options() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut length = 0;
+            let mut asked = Vec::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
+                    length = v.trim().parse().unwrap();
+                }
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            asked.resize(length, 0);
+            reader.read_exact(&mut asked).unwrap();
+            let content = r#"{"media":"29x90","objects":[{"type":"text","x":0,"y":0,"w":50,"h":20,"text":"neu"}]}"#;
+            let body = json!({"choices":[{"message":{"content":content}}]}).to_string();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            String::from_utf8(asked).unwrap()
+        });
+        let mut label = Label::text("29x90", "alt").unwrap();
+        let picture = crate::model::Object { x: 3.0, y: 4.0, w: 30.0, h: 20.0, rotation: 90.0, kind: Kind::Image { file: "logo.png".into(), mode: crate::model::ImageMode::Line, invert: true } };
+        label.objects.push(picture.clone());
+        let settings = Settings { ai_base_url: format!("http://127.0.0.1:{port}/v1"), ai_model: "m".into(), ..Default::default() };
+        let result = refine(&settings, &label, "größer").unwrap();
+        assert_eq!(result.objects[0], picture, "same picture, same options, first");
+        assert_eq!(result.objects.len(), 2);
+        assert!(!server.join().unwrap().contains("logo.png"), "the model never sees pictures");
+    }
+
+    #[test]
     fn variants_keep_only_valid_labels() {
         let good = r#"{"media":"62","objects":[{"type":"text","x":0,"y":0,"w":9,"h":9,"text":"a"}]}"#;
         let bad = r#"{"media":"a4","objects":[]}"#;
@@ -200,7 +240,7 @@ mod tests {
     fn prompt_documents_every_option_and_examples_are_valid() {
         for m in MEDIA {
             let prompt = system_prompt(m.id).unwrap();
-            for key in ["invert", "underline", "\"line\"", "\"style\"", "dashed", "dotted", "double", "fill", "radius", "stroke", "{datum}", "Ziffern", "Bilder"] {
+            for key in ["invert", "underline", "\"line\"", "\"style\"", "dashed", "dotted", "double", "fill", "radius", "stroke", "{datum}", "Ziffern", "Bilder", "\"code\"", "WIFI:T:WPA", "ean13", "code128", "{datum+365}", "{zeit}", "{nr}", "numbering", "valign", "line_spacing", "spacing", "gesperrt", "ellipse", "Kreis"] {
                 assert!(prompt.contains(key), "{key}");
             }
             assert!(!prompt.contains('$'), "unfilled placeholder");
@@ -218,7 +258,21 @@ mod tests {
             assert!(shots.contains(key), "{key}");
         }
         println!("prompt {} chars, examples {}", system_prompt("29x90").unwrap().chars().count(), shots.chars().count());
-        assert!(system_prompt("29x90").unwrap().chars().count() < 4500);
+        assert!(system_prompt("29x90").unwrap().chars().count() < 4300);
+    }
+
+    #[test]
+    fn codes_survive_parse_reply_and_the_prompt_teaches_wishes() {
+        let reply = r#"{"media":"29x90","objects":[
+            {"type":"code","x":4,"y":4,"w":60,"h":60,"data":"WIFI:T:WPA;S:Gast;P:geheim;;","symbology":"qr"},
+            {"type":"text","x":70,"y":4,"w":150,"h":60,"text":"WLAN Gast"}]}"#;
+        let label = parse_reply(reply).unwrap();
+        assert!(matches!(&label.objects[0].kind, Kind::Code { data, .. } if data.starts_with("WIFI:")));
+        assert!(parse_reply(&reply.replace("\"w\":60", "\"w\":3")).is_err(), "too small");
+        let prompt = system_prompt("29x90").unwrap();
+        for key in ["QR-Code mit Link", "WLAN-QR-Code", "Strichcode 4012345678901", "nur mit genannten Angaben"] {
+            assert!(prompt.contains(key), "{key}");
+        }
     }
 
     #[test]
@@ -277,6 +331,26 @@ mod tests {
         let r = refine(&settings, &plain, "schwarzer Balken oben").unwrap();
         if !r.objects.iter().any(|o| matches!(o.kind, Kind::Text { invert: true, .. })) { failures.push("schwarzer Balken oben".into()); }
         out.push(r);
+
+        // Wishes for the newer options.
+        let mut check = |wish: &str, from: &Label, ok: &dyn Fn(&Label) -> bool, failures: &mut Vec<String>| {
+            let r = refine(&settings, from, wish).unwrap();
+            let drawn = crate::render::Renderer::new(std::env::temp_dir()).render(&r);
+            if !ok(&r) || drawn.is_err() {
+                failures.push(format!("{wish}: {}{}", serde_json::to_string(&r).unwrap_or_default(), drawn.err().map(|e| format!(" ({e:#})")).unwrap_or_default()));
+            }
+            out.push(r);
+        };
+        let texts = |l: &Label| l.objects.iter().filter_map(|o| if let Kind::Text { text, .. } = &o.kind { Some(text.clone()) } else { None }).collect::<Vec<_>>();
+        check("QR-Code mit https://example.org rechts", &plain, &|l| {
+            let code = l.objects.iter().find(|o| matches!(&o.kind, Kind::Code { data, symbology: crate::model::Symbology::Qr } if data.contains("https://example.org")));
+            let text_x = l.objects.iter().filter(|o| matches!(o.kind, Kind::Text { .. })).map(|o| o.x).fold(f32::MAX, f32::min);
+            code.is_some_and(|c| c.x > text_x)
+        }, &mut failures);
+        check("haltbar bis in einem Jahr ergänzen", &plain, &|l| texts(l).iter().any(|t| t.contains("{datum+365}") || t.contains("{datum+366}")), &mut failures);
+        check("durchnummerieren", &plain, &|l| texts(l).iter().any(|t| t.contains("{nr}")), &mut failures);
+        check("Rahmen als Ellipse", &base, &|l| l.objects.iter().any(|o| matches!(o.kind, Kind::Rect { shape: crate::model::Shape::Ellipse, .. })), &mut failures);
+        check("Text nach oben", &plain, &|l| l.objects.iter().any(|o| matches!(o.kind, Kind::Text { valign: crate::model::VAlign::Top, .. })), &mut failures);
 
         // Numbers become digits.
         let all = variants(&settings, "sechs Flaschen Apfelsaft, dritter Mai", "29x90").unwrap();

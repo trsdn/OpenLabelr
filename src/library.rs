@@ -78,7 +78,7 @@ impl Library {
         let mut label = label.clone();
         // Pictures from elsewhere are copied in, so templates stay self-contained.
         for o in &mut label.objects {
-            if let Kind::Image { file } = &mut o.kind {
+            if let Kind::Image { file, .. } = &mut o.kind {
                 if Path::new(file.as_str()).is_absolute() {
                     *file = self.add_image(Path::new(file.as_str()))?;
                 }

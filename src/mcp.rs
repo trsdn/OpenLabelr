@@ -17,7 +17,7 @@ const CONFIRM_ABOVE: u64 = 20;
 fn client_label(value: &Value) -> anyhow::Result<Label> {
     let label: Label = serde_json::from_value(value.clone()).context("label ist ungültig")?;
     for o in &label.objects {
-        if let Kind::Image { file } = &o.kind {
+        if let Kind::Image { file, .. } = &o.kind {
             anyhow::ensure!(is_plain_name(file), "Bilder im Etikett müssen aus der Bibliothek stammen");
         }
     }
@@ -41,21 +41,24 @@ fn allowed_file(file: &str, folders: &[PathBuf]) -> anyhow::Result<String> {
 
 fn tools() -> Value {
     let media: Vec<_> = MEDIA.iter().map(|m| m.id).collect();
-    let label_format = "Vollständiges Etikett wie von get_template: {media, orientation, objects:[…]}, Maße in Punkt. Objekte: \
-        {type:text, x,y,w,h, text, font, bold, italic, size, auto_fit, align:left|center|right, invert (weiß auf schwarz im Kasten), underline}; \
-        {type:rect, x,y,w,h, stroke 0.5–8, radius, style:solid|dashed|dotted|double, fill (schwarze Fläche)}; \
+    let label_format = "Vollständiges Etikett wie von get_template: {media, orientation, numbering:{start,step,digits} (für {nr}), objects:[…]}, Maße in Punkt. Platzhalter in text und data: {datum}, {datum+30}, {datum-7}, {zeit}, {jahr}, {monat}, {kw}, {nr} (laufende Nummer, je Kopie eine andere), sonst Eingabefelder. Objekte: \
+        {type:text, x,y,w,h, text, font, bold, italic, size, auto_fit, align:left|center|right, invert (weiß auf schwarz im Kasten), underline, valign:top|middle|bottom, line_spacing 0.7–2, spacing -1–10 pt}; \
+        {type:rect, x,y,w,h, stroke 0.5–8, radius, style:solid|dashed|dotted|double, fill (schwarze Fläche), shape:rect|ellipse}; \
         {type:line, x,y,w,h, stroke 0.5–8, style} (gerade Linie mittig im Kasten, waagerecht wenn w >= h); \
-        {type:symbol, font, code, x,y,w,h}; {type:image, file}. Fehlende Eigenschaften nehmen Standardwerte.";
+        {type:code, x,y,w,h, data, symbology:qr|code128|ean13} (QR-Code oder Strichcode in ganzen Druckpunkten, Ruhezone im Kasten, kein Klartext; data nimmt Platzhalter; EAN-13 12 oder 13 Ziffern); \
+        {type:symbol, font, code, x,y,w,h}; {type:image, file, mode:auto|line|photo, invert}. Spätere Objekte liegen über früheren. Fehlende Eigenschaften nehmen Standardwerte.";
     let source = json!({
         "template": {"type": "string", "description": "Name einer Vorlage"},
         "text": {"type": "string", "description": "Einfaches Textetikett, \\n trennt Zeilen"},
         "file": {"type": "string", "description": "Bild oder PDF aus <Bibliothek>/inbox oder einem freigegebenen Ordner"},
         "label": {"type": "object", "description": label_format},
         "media": {"type": "string", "enum": media},
-        "values": {"type": "object", "description": "Platzhalter, z. B. {\"inhalt\":\"Mus\"}", "additionalProperties": {"type": "string"}}
+        "values": {"type": "object", "description": "Platzhalter, z. B. {\"inhalt\":\"Mus\"}", "additionalProperties": {"type": "string"}},
+        "start": {"type": "integer", "description": "Erste Nummer für {nr} (jede Kopie zählt um den Schritt der Vorlage weiter)"}
     });
     let mut printing = source.clone();
     printing["copies"] = json!({"type": "integer", "minimum": 1, "maximum": 99});
+    printing["cut"] = json!({"type": "string", "enum": ["each", "end"], "description": "Schneiden bei mehreren Stück: each = nach jedem Etikett (Standard), end = erst am Ende"});
     printing["confirm"] = json!({"type": "boolean", "description": "Nötig ab 21 Stück; nur nach Zustimmung des Nutzers setzen"});
     let object = |properties: Value, required: Value| json!({"type": "object", "properties": properties, "required": required});
     json!([
@@ -80,7 +83,11 @@ fn source(args: &Value, folders: &[PathBuf]) -> anyhow::Result<Source> {
         v => serde_json::from_value(v.clone()).context("values müssen Texte sein")?,
     };
     let file = text("file").map(|f| allowed_file(&f, folders)).transpose()?;
-    Ok(Source { template: text("template"), text: text("text"), file, label, media: text("media"), values })
+    let start = match &args["start"] {
+        Value::Null => None,
+        v => Some(v.as_i64().context("start muss eine ganze Zahl sein")?),
+    };
+    Ok(Source { template: text("template"), text: text("text"), file, label, media: text("media"), values, start })
 }
 
 fn call(library: &Library, folders: &[PathBuf], renderer: &mut Renderer, name: &str, args: &Value) -> anyhow::Result<Value> {
@@ -98,7 +105,7 @@ fn call(library: &Library, folders: &[PathBuf], renderer: &mut Renderer, name: &
         }
         "render_preview" => {
             let label = ops::resolve(library, &source(args, folders)?)?;
-            let png = renderer.render(&label)?.png()?;
+            let png = renderer.render(&label.numbered(0))?.png()?;
             Ok(json!([{"type": "image", "mimeType": "image/png", "data": base64::engine::general_purpose::STANDARD.encode(png)}]))
         }
         "print_label" => {
@@ -111,7 +118,12 @@ fn call(library: &Library, folders: &[PathBuf], renderer: &mut Renderer, name: &
                 "{copies} Etiketten: bitte beim Nutzer nachfragen und dann confirm=true setzen"
             );
             let label = ops::resolve(library, &source(args, folders)?)?;
-            text(crate::print::print(renderer, &label, u32::try_from(copies).unwrap_or(u32::MAX))?)
+            let cut = match args["cut"].as_str() {
+                None | Some("each") => crate::print::Cut::Each,
+                Some("end") => crate::print::Cut::End,
+                Some(other) => anyhow::bail!("cut muss each oder end sein, nicht „{other}“"),
+            };
+            text(crate::print::print(renderer, &label, u32::try_from(copies).unwrap_or(u32::MAX), cut)?)
         }
         "printer_status" => text(serde_json::to_string(&crate::print::status())?),
         other => anyhow::bail!("unbekanntes Werkzeug: {other}"),
@@ -208,5 +220,18 @@ mod tests {
         assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 6);
         assert_eq!(replies[2]["result"]["content"][0]["type"], "image");
         assert_eq!(replies[3]["result"]["isError"], true);
+    }
+
+    #[test]
+    fn print_label_offers_cut_and_rejects_unknown_values() {
+        let tools = tools();
+        let print = tools.as_array().unwrap().iter().find(|t| t["name"] == "print_label").unwrap();
+        assert_eq!(print["inputSchema"]["properties"]["cut"]["enum"], json!(["each", "end"]));
+        assert!(print["inputSchema"]["properties"]["start"].is_object());
+        assert!(tools.as_array().unwrap().iter().find(|t| t["name"] == "render_preview").unwrap()["inputSchema"]["properties"]["cut"].is_null());
+        let lib = Library::new(std::env::temp_dir().join("ol-mcp-cut"));
+        let mut renderer = Renderer::new(lib.image_dir());
+        let err = call(&lib, &[], &mut renderer, "print_label", &json!({"text": "Mus", "copies": 2, "cut": "sometimes"})).unwrap_err();
+        assert!(err.to_string().contains("each oder end"), "{err}");
     }
 }

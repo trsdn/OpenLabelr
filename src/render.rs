@@ -1,7 +1,7 @@
 //! One renderer for preview, PNG export and print. The result is 1 bit
 //! (black or white), exactly what the thermal head will do.
 
-use crate::model::{media, Align, Kind, Label, LineStyle, Object, Orientation, PX_PER_PT};
+use crate::model::{media, Align, ImageMode, Kind, Label, LineStyle, Object, Orientation, Shape, VAlign, PX_PER_PT};
 use cosmic_text::{Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, Style, SwashCache, Weight, Wrap};
 use std::path::{Path, PathBuf};
 use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, PixmapPaint, PremultipliedColorU8, Rect, Stroke, Transform};
@@ -43,6 +43,16 @@ struct TextSpec<'a> {
     font: &'a str,
     bold: bool,
     italic: bool,
+    /// Line height factor.
+    line: f32,
+    /// Extra space after each letter, in the unit of the size it is used with (pixels).
+    track: f32,
+}
+
+impl<'a> TextSpec<'a> {
+    fn plain(text: &'a str, font: &'a str, bold: bool, italic: bool) -> Self {
+        TextSpec { text, font, bold, italic, line: 1.0, track: 0.0 }
+    }
 }
 
 impl Renderer {
@@ -90,7 +100,7 @@ impl Renderer {
             .family(Family::Name(&family))
             .weight(if spec.bold { Weight::BOLD } else { Weight::NORMAL })
             .style(if spec.italic { Style::Italic } else { Style::Normal });
-        let mut buffer = Buffer::new(&mut self.fonts, Metrics::new(size, size * LINE_HEIGHT));
+        let mut buffer = Buffer::new(&mut self.fonts, Metrics::new(size, size * LINE_HEIGHT * spec.line));
         buffer.set_wrap(Wrap::None);
         buffer.set_size(None, None);
         buffer.set_text(spec.text, &attrs, Shaping::Advanced, None);
@@ -103,11 +113,21 @@ impl Renderer {
         let buffer = self.layout(spec, size);
         buffer
             .layout_runs()
-            .fold((0.0f32, 0.0f32), |(w, h), run| (w.max(run.line_w), h.max(run.line_top + run.line_height)))
+            .fold((0.0f32, 0.0f32), |(w, h), run| (w.max(run.line_w + spec.track * run.glyphs.len().saturating_sub(1) as f32), h.max(run.line_top + run.line_height)))
     }
 
     /// Largest size at which the text fits into `w` × `h` pixels.
     fn fit(&mut self, spec: &TextSpec, w: f32, h: f32) -> f32 {
+        if spec.track != 0.0 {
+            // Letter spacing does not scale with the size, so search for the size.
+            let (mut lo, mut hi) = (4.0f32, 400.0f32);
+            for _ in 0..16 {
+                let mid = (lo + hi) / 2.0;
+                let (tw, th) = self.measure(spec, mid);
+                if tw <= w + 0.5 && th <= h + 0.5 { lo = mid } else { hi = mid }
+            }
+            return lo;
+        }
         // Text scales almost linearly, so one measurement gets close.
         let (tw, th) = self.measure(spec, 100.0);
         if tw <= 0.0 || th <= 0.0 {
@@ -144,8 +164,8 @@ impl Renderer {
         let mut end = 0.0f32;
         for o in &label.objects {
             let needed = match (&o.kind, label.orientation) {
-                (Kind::Text { text, font, bold, italic, size, auto_fit, invert, .. }, Orientation::Landscape) => {
-                    let spec = TextSpec { text, font, bold: *bold, italic: *italic };
+                (Kind::Text { text, font, bold, italic, size, auto_fit, invert, line_spacing, spacing, .. }, Orientation::Landscape) => {
+                    let spec = TextSpec { text, font, bold: *bold, italic: *italic, line: *line_spacing, track: spacing * PX_PER_PT };
                     let (padx, pady) = if *invert { INVERT_PAD } else { (0.0, 0.0) };
                     let size = if *auto_fit {
                         let (_, th) = self.measure(&spec, 100.0);
@@ -209,8 +229,8 @@ impl Renderer {
         let (w, h) = (((o.w * PX_PER_PT).round() as u32).max(1), ((o.h * PX_PER_PT).round() as u32).max(1));
         let mut layer = Pixmap::new(w, h).ok_or_else(|| anyhow::anyhow!("Objekt zu groß"))?;
         match &o.kind {
-            Kind::Text { text, font, bold, italic, size, auto_fit, align, invert, underline } => {
-                let spec = TextSpec { text, font, bold: *bold, italic: *italic };
+            Kind::Text { text, font, bold, italic, size, auto_fit, align, invert, underline, valign, line_spacing, spacing } => {
+                let spec = TextSpec { text, font, bold: *bold, italic: *italic, line: *line_spacing, track: spacing * PX_PER_PT };
                 if *invert {
                     let padx = (INVERT_PAD.0 * PX_PER_PT).min(w as f32 / 6.0).round() as u32;
                     let pady = (INVERT_PAD.1 * PX_PER_PT).min(h as f32 / 6.0).round() as u32;
@@ -218,37 +238,37 @@ impl Renderer {
                     let (iw, ih) = (w.saturating_sub(2 * padx).max(1), h.saturating_sub(2 * pady).max(1));
                     if let Some(mut inner) = Pixmap::new(iw, ih) {
                         let px = if *auto_fit { self.fit(&spec, iw as f32, ih as f32) } else { size * PX_PER_PT };
-                        self.draw_text(&mut inner, &spec, px, *align, false, *underline);
+                        self.draw_text(&mut inner, &spec, px, *align, *valign, false, *underline);
                         layer.draw_pixmap(padx as i32, pady as i32, inner.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
                     }
                 } else {
                     let px = if *auto_fit { self.fit(&spec, w as f32, h as f32) } else { size * PX_PER_PT };
-                    self.draw_text(&mut layer, &spec, px, *align, true, *underline);
+                    self.draw_text(&mut layer, &spec, px, *align, *valign, true, *underline);
                 }
             }
             Kind::Symbol { font, code } => {
                 let ch = char::from_u32(*code).unwrap_or('?').to_string();
                 // Brother's symbol fonts; a missing one shows as an empty box.
                 if self.has_font(font) {
-                    let spec = TextSpec { text: &ch, font, bold: false, italic: false };
+                    let spec = TextSpec::plain(&ch, font, false, false);
                     let px = self.fit(&spec, w as f32, h as f32);
-                    self.draw_text(&mut layer, &spec, px, Align::Center, true, false);
+                    self.draw_text(&mut layer, &spec, px, Align::Center, VAlign::Middle, true, false);
                 } else {
                     stroke_rect(&mut layer, 2.0 * PX_PER_PT, 0.0, LineStyle::Solid);
                 }
             }
-            Kind::Rect { stroke, radius, style, fill } => {
-                if *fill {
-                    fill_rounded(&mut layer, radius * PX_PER_PT);
-                } else {
-                    stroke_rect(&mut layer, stroke * PX_PER_PT, radius * PX_PER_PT, *style);
-                }
-            }
+            Kind::Rect { stroke, radius, style, fill, shape } => match (shape, fill) {
+                (Shape::Rect, true) => fill_rounded(&mut layer, radius * PX_PER_PT),
+                (Shape::Rect, false) => stroke_rect(&mut layer, stroke * PX_PER_PT, radius * PX_PER_PT, *style),
+                (Shape::Ellipse, true) => fill_ellipse(&mut layer),
+                (Shape::Ellipse, false) => stroke_ellipse(&mut layer, stroke * PX_PER_PT, *style),
+            },
             Kind::Line { stroke, style } => draw_line(&mut layer, stroke * PX_PER_PT, *style),
-            Kind::Image { file } => {
+            Kind::Code { data, symbology } => crate::code::draw(&mut layer, data, *symbology)?,
+            Kind::Image { file, mode, invert } => {
                 let path = self.image_path(file)?;
                 let img = image::open(&path).map_err(|e| anyhow::anyhow!("Bild {}: {e}", path.display()))?;
-                draw_image(&mut layer, &img);
+                draw_image(&mut layer, &img, *mode, *invert);
             }
         }
         Ok(layer)
@@ -260,22 +280,28 @@ impl Renderer {
         Ok(self.image_dir.join(file))
     }
 
-    fn draw_text(&mut self, layer: &mut Pixmap, spec: &TextSpec, size: f32, align: Align, black: bool, underline: bool) {
+    fn draw_text(&mut self, layer: &mut Pixmap, spec: &TextSpec, size: f32, align: Align, valign: VAlign, black: bool, underline: bool) {
         let buffer = self.layout(spec, size);
         let runs: Vec<_> = buffer.layout_runs().collect();
         let total = runs.iter().fold(0.0f32, |h, r| h.max(r.line_top + r.line_height));
         let (w, h) = (layer.width() as i32, layer.height() as i32);
-        let top = ((h as f32 - total) / 2.0).round() as i32;
+        let top = match valign {
+            VAlign::Top => 0.0,
+            VAlign::Middle => (h as f32 - total) / 2.0,
+            VAlign::Bottom => h as f32 - total,
+        }
+        .round() as i32;
         let ink = if black { PremultipliedColorU8::from_rgba(0, 0, 0, 255) } else { PremultipliedColorU8::from_rgba(255, 255, 255, 255) };
         for run in &runs {
+            let line_w = run.line_w + spec.track * run.glyphs.len().saturating_sub(1) as f32;
             let left = match align {
                 Align::Left => 0.0,
-                Align::Center => (w as f32 - run.line_w) / 2.0,
-                Align::Right => w as f32 - run.line_w,
+                Align::Center => (w as f32 - line_w) / 2.0,
+                Align::Right => w as f32 - line_w,
             }
             .round() as i32;
-            for glyph in run.glyphs {
-                let physical = glyph.physical((0.0, 0.0), 1.0);
+            for (n, glyph) in run.glyphs.iter().enumerate() {
+                let physical = glyph.physical((spec.track * n as f32, 0.0), 1.0);
                 let pixels = layer.pixels_mut();
                 self.cache.with_pixels(&mut self.fonts, physical.cache_key, Color::rgb(0, 0, 0), |x, y, color| {
                     let px = left + physical.x + x;
@@ -287,11 +313,11 @@ impl Renderer {
                     }
                 });
             }
-            if underline && run.line_w > 0.0 {
+            if underline && line_w > 0.0 {
                 let thick = (size * 0.07).round().max(1.0) as i32;
                 let y = top + run.line_y.round() as i32 + (size * 0.12).round() as i32;
                 for py in y.max(0)..(y + thick).min(h) {
-                    for px in left.max(0)..(left + run.line_w.round() as i32).min(w) {
+                    for px in left.max(0)..(left + line_w.round() as i32).min(w) {
                         if let Some(ink) = ink {
                             layer.pixels_mut()[(py * w + px) as usize] = ink;
                         }
@@ -498,6 +524,57 @@ fn stroke_rect(layer: &mut Pixmap, stroke: f32, radius: f32, style: LineStyle) {
     }
 }
 
+fn fill_ellipse(layer: &mut Pixmap) {
+    let (w, h) = (layer.width() as f32, layer.height() as f32);
+    if let Some(path) = Rect::from_ltrb(0.0, 0.0, w, h).and_then(PathBuilder::from_oval) {
+        layer.fill_path(&path, &black(), FillRule::Winding, Transform::identity(), None);
+    }
+}
+
+/// An elliptic outline inside the layer. Solid and double are plain strokes; dashes are spread
+/// evenly around the circumference, dots too.
+fn stroke_ellipse(layer: &mut Pixmap, stroke: f32, style: LineStyle) {
+    let (w, h) = (layer.width() as f32, layer.height() as f32);
+    let inset = stroke / 2.0;
+    let (l, t, r, b) = (inset, inset, w - inset, h - inset);
+    if r <= l || b <= t {
+        return;
+    }
+    let ring = |layer: &mut Pixmap, l: f32, t: f32, r: f32, b: f32, width: f32, dash: Option<(f32, f32)>| {
+        let Some(path) = Rect::from_ltrb(l, t, r, b).and_then(PathBuilder::from_oval) else { return };
+        let dash = dash.and_then(|(on, off)| tiny_skia::StrokeDash::new(vec![on, off], 0.0));
+        layer.stroke_path(&path, &black(), &Stroke { width, dash, ..Stroke::default() }, Transform::identity(), None);
+    };
+    // Ramanujan's approximation of the circumference.
+    let (a, c) = ((r - l) / 2.0, (b - t) / 2.0);
+    let perimeter = std::f32::consts::PI * (3.0 * (a + c) - ((3.0 * a + c) * (a + 3.0 * c)).sqrt());
+    match style {
+        LineStyle::Solid => ring(layer, l, t, r, b, stroke, None),
+        LineStyle::Double => {
+            ring(layer, l, t, r, b, stroke, None);
+            let gap = 2.0 * stroke;
+            ring(layer, l + gap, t + gap, r - gap, b - gap, stroke, None);
+        }
+        LineStyle::Dashed => {
+            let s = stroke.round().max(1.0);
+            let (d, g) = (4.0 * s, 2.0 * s);
+            let n = (perimeter / (d + g)).round().max(1.0);
+            let k = perimeter / (n * (d + g));
+            ring(layer, l, t, r, b, s, Some((d * k, g * k)));
+        }
+        LineStyle::Dotted => {
+            let n = 360;
+            let points: Vec<(f32, f32)> = (0..=n)
+                .map(|i| {
+                    let u = std::f32::consts::TAU * i as f32 / n as f32;
+                    ((l + r) / 2.0 + a * u.cos(), (t + b) / 2.0 + c * u.sin())
+                })
+                .collect();
+            dots(layer, &[points], stroke, true);
+        }
+    }
+}
+
 fn draw_line(layer: &mut Pixmap, stroke: f32, style: LineStyle) {
     let (w, h) = (layer.width() as f32, layer.height() as f32);
     let horizontal = w >= h;
@@ -526,8 +603,9 @@ fn draw_line(layer: &mut Pixmap, stroke: f32, style: LineStyle) {
     }
 }
 
-/// Fit the picture into the box keeping its aspect, then dither to 1 bit.
-fn draw_image(layer: &mut Pixmap, img: &image::DynamicImage) {
+/// Fit the picture into the box keeping its aspect, then reduce it to 1 bit: a threshold
+/// for line art, dithering for photos; `Auto` decides by the picture.
+fn draw_image(layer: &mut Pixmap, img: &image::DynamicImage, mode: ImageMode, invert: bool) {
     let (w, h) = (layer.width(), layer.height());
     let scaled = img.resize(w, h, image::imageops::FilterType::CatmullRom).to_rgba8();
     let (sw, sh) = scaled.dimensions();
@@ -541,7 +619,14 @@ fn draw_image(layer: &mut Pixmap, img: &image::DynamicImage) {
     // Line art (stamps, codes, text) has few mid-greys, only on smoothed edges. Dithering
     // would fray those edges, so it gets a clean threshold; photos are dithered.
     let mid = gray.iter().filter(|g| (64.0..192.0).contains(*g)).count();
-    let line_art = mid * 8 < gray.len();
+    let line_art = match mode {
+        ImageMode::Auto => mid * 8 < gray.len(),
+        ImageMode::Line => true,
+        ImageMode::Photo => false,
+    };
+    if invert {
+        gray.iter_mut().for_each(|g| *g = 255.0 - *g);
+    }
     let (x0, y0) = ((w - sw) / 2, (h - sh) / 2);
     let pixels = layer.pixels_mut();
     for y in 0..sh {
@@ -567,6 +652,7 @@ fn draw_image(layer: &mut Pixmap, img: &image::DynamicImage) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Symbology;
 
     fn renderer() -> Renderer {
         Renderer::new(std::env::temp_dir())
@@ -619,7 +705,7 @@ mod tests {
     fn labels_cannot_read_files_outside_the_library() {
         for file in ["/etc/hosts", "../secret.png", "a/../../b.png", ".."] {
             let mut label = Label::text("29x90", "x").unwrap();
-            label.objects[0].kind = Kind::Image { file: file.into() };
+            label.objects[0].kind = Kind::image(file.into());
             let error = renderer().render(&label).err().expect(file);
             assert!(error.to_string().contains("nicht in der Bibliothek"), "{file}: {error}");
         }
@@ -629,7 +715,7 @@ mod tests {
     fn line_art_gets_clean_edges_and_photos_are_dithered() {
         let ink = |img: image::GrayImage| {
             let mut layer = Pixmap::new(40, 40).unwrap();
-            draw_image(&mut layer, &image::DynamicImage::ImageLuma8(img));
+            draw_image(&mut layer, &image::DynamicImage::ImageLuma8(img), ImageMode::Auto, false);
             layer.pixels().iter().filter(|p| p.alpha() > 0).count()
         };
         // Black left half with one column of smoothed edge: the light edge stays white.
@@ -638,6 +724,51 @@ mod tests {
         // Even mid-grey becomes a pattern of about half the dots.
         let photo = image::GrayImage::from_pixel(40, 40, image::Luma([128]));
         assert!((600..1000).contains(&ink(photo)));
+    }
+
+    #[test]
+    fn image_mode_and_invert_decide_how_a_picture_turns_black_and_white() {
+        let drawn = |img: &image::GrayImage, mode, invert| {
+            let mut layer = Pixmap::new(40, 40).unwrap();
+            draw_image(&mut layer, &image::DynamicImage::ImageLuma8(img.clone()), mode, invert);
+            layer.pixels().iter().map(|p| p.alpha() > 0).collect::<Vec<_>>()
+        };
+        let count = |v: &[bool]| v.iter().filter(|b| **b).count();
+        // Light grey is "line art" to Auto (nothing printed); as a photo it is dithered to about 21 % ink.
+        let light = image::GrayImage::from_pixel(40, 40, image::Luma([200]));
+        assert_eq!(count(&drawn(&light, ImageMode::Auto, false)), 0);
+        assert_eq!(count(&drawn(&light, ImageMode::Line, false)), 0);
+        let photo = count(&drawn(&light, ImageMode::Photo, false));
+        assert!((250..450).contains(&photo), "{photo}");
+        // Mid grey: Auto dithers it, Line cuts it hard (100 is black, 160 white).
+        let dark = image::GrayImage::from_pixel(40, 40, image::Luma([100]));
+        assert_eq!(count(&drawn(&dark, ImageMode::Line, false)), 1600);
+        let mid = count(&drawn(&dark, ImageMode::Auto, false));
+        assert!(mid > 600 && mid < 1200, "dithered: {mid}");
+        assert_eq!(count(&drawn(&image::GrayImage::from_pixel(40, 40, image::Luma([160])), ImageMode::Line, false)), 0);
+        // Invert swaps black and white, also for pictures drawn as a threshold.
+        let art = image::GrayImage::from_fn(40, 40, |x, _| image::Luma([if x < 20 { 0 } else { 255 }]));
+        let (plain, inv) = (drawn(&art, ImageMode::Auto, false), drawn(&art, ImageMode::Auto, true));
+        assert!(plain.iter().zip(&inv).all(|(a, b)| a != b));
+        assert!(plain[0] && !plain[39] && !inv[0] && inv[39]);
+        assert_eq!(count(&drawn(&art, ImageMode::Line, true)), 800);
+    }
+
+    #[test]
+    fn a_stored_image_renders_with_its_mode() {
+        let dir = std::env::temp_dir().join(format!("ol-img-mode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        image::GrayImage::from_pixel(20, 20, image::Luma([200])).save(dir.join("hell.png")).unwrap();
+        let render = |kind: Kind| {
+            let mut label = Label::text("29x90", "x").unwrap();
+            label.objects = vec![Object { x: 0.0, y: 0.0, w: 40.0, h: 40.0, rotation: 0.0, kind }];
+            ink(&Renderer::new(&dir).render(&label).unwrap())
+        };
+        let mode = |mode, invert| Kind::Image { file: "hell.png".into(), mode, invert };
+        assert_eq!(render(mode(ImageMode::Auto, false)), 0);
+        assert!(render(mode(ImageMode::Photo, false)) > 1000);
+        assert!(render(mode(ImageMode::Auto, true)) > 10_000, "inverted white paper is black");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn px(b: &Bitmap, x: u32, y: u32) -> bool {
@@ -663,7 +794,7 @@ mod tests {
     }
 
     fn rect(stroke: f32, radius: f32, style: LineStyle, fill: bool) -> Kind {
-        Kind::Rect { stroke, radius, style, fill }
+        Kind::Rect { stroke, radius, style, fill, shape: Shape::Rect }
     }
 
     fn ink(b: &Bitmap) -> usize {
@@ -708,6 +839,50 @@ mod tests {
         assert!(ink(&filled) > 5 * ink(&solid));
     }
 
+    fn ellipse(style: LineStyle, fill: bool) -> Kind {
+        Kind::Rect { stroke: 1.5, radius: 9.0, style, fill, shape: Shape::Ellipse }
+    }
+
+    #[test]
+    fn ellipse_is_an_outline_a_disc_or_double_and_follows_the_box() {
+        // Box 100 × 60 pt at (10, 4): 417 × 250 px from (42, 17), centre (250, 142).
+        let solid = one(ellipse(LineStyle::Solid, false), 10.0, 4.0, 100.0, 60.0);
+        assert_eq!(runs(&solid, true, 142, 42, 460), 2, "left and right edge");
+        assert_eq!(runs(&solid, false, 250, 17, 267), 2, "top and bottom edge");
+        assert!(!px(&solid, 42 + 2, 17 + 2) && !px(&solid, 250, 142), "corner and inside stay white");
+        let (l, t, r, b) = black_bounds(&solid);
+        assert!((l as i32 - 42).abs() <= 1 && (r as i32 - 458).abs() <= 1 && (t as i32 - 17).abs() <= 1 && (b as i32 - 266).abs() <= 1, "{l} {t} {r} {b}");
+        // Edge thickness is the stroke: 1.5 pt = 6 px.
+        let thick = (42..120).filter(|x| px(&solid, *x, 142)).count();
+        assert!((5..=7).contains(&thick), "{thick}");
+        let disc = one(ellipse(LineStyle::Solid, true), 10.0, 4.0, 100.0, 60.0);
+        assert!(px(&disc, 250, 142) && px(&disc, 60, 142) && !px(&disc, 42, 17));
+        let share = ink(&disc) as f32 / (417.0 * 250.0);
+        assert!((share - std::f32::consts::FRAC_PI_4).abs() < 0.02, "{share}");
+        let double = one(ellipse(LineStyle::Double, false), 10.0, 4.0, 100.0, 60.0);
+        assert_eq!(runs(&double, true, 142, 42, 460), 4, "two lines on each side");
+        assert_eq!(runs(&double, false, 250, 17, 267), 4);
+        let dashed = one(ellipse(LineStyle::Dashed, false), 10.0, 4.0, 100.0, 60.0);
+        let dotted = one(ellipse(LineStyle::Dotted, false), 10.0, 4.0, 100.0, 60.0);
+        assert!(ink(&dashed) < ink(&solid) && ink(&dotted) < ink(&dashed), "{} {} {}", ink(&solid), ink(&dashed), ink(&dotted));
+        // Dashes and dots spread all the way round: every quarter of the outline has ink.
+        for bm in [&dashed, &dotted] {
+            for (x0, x1, y0, y1) in [(42, 250, 17, 142), (250, 459, 17, 142), (42, 250, 142, 267), (250, 459, 142, 267)] {
+                let n = (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).filter(|(x, y)| px(bm, *x, *y)).count();
+                assert!(n > 300, "{n}");
+            }
+        }
+        let gaps = |bm: &Bitmap| (0..360).filter(|i| {
+            let u = std::f32::consts::TAU * *i as f32 / 360.0;
+            !px(bm, (250.0 + 206.0 * u.cos()) as u32, (142.0 + 123.0 * u.sin()) as u32)
+        }).count();
+        assert!(gaps(&dashed) > 40 && gaps(&dotted) > 40, "{} {}", gaps(&dashed), gaps(&dotted));
+        // A circle stays round and the radius is ignored.
+        let circle = one(ellipse(LineStyle::Solid, true), 10.0, 4.0, 40.0, 40.0);
+        let (l, t, r, b) = black_bounds(&circle);
+        assert!(((r - l) as i32 - (b - t) as i32).abs() <= 1);
+    }
+
     #[test]
     fn line_follows_the_longer_axis_and_is_centred() {
         // 100 x 20 pt box at (10, 10): 417 x 83 px from (42, 42); the line is 6 px thick at y 83.
@@ -743,6 +918,9 @@ mod tests {
             align: Align::Center,
             invert,
             underline,
+            valign: VAlign::Middle,
+            line_spacing: 1.0,
+            spacing: 0.0,
         };
         let plain = one(text(false, false), 10.0, 10.0, 200.0, 50.0);
         let inv = one(text(true, false), 10.0, 10.0, 200.0, 50.0);
@@ -772,6 +950,91 @@ mod tests {
         let spelled = old.replace(r#""radius":6"#, r#""radius":6,"style":"solid","fill":false"#).replace(r#""bold":true"#, r#""bold":true,"invert":false,"underline":false"#);
         let b = renderer().render(&serde_json::from_str(&spelled).unwrap()).unwrap();
         assert!(a.pixels == b.pixels && ink(&a) > 0);
+        // The text layout options spelled out with their defaults change nothing either.
+        let layout = spelled.replace(r#""underline":false"#, r#""underline":false,"valign":"middle","line_spacing":1.0,"spacing":0.0"#);
+        assert!(layout != spelled);
+        let c = renderer().render(&serde_json::from_str(&layout).unwrap()).unwrap();
+        assert!(a.pixels == c.pixels);
+    }
+
+    fn text_with(text: &str, size: f32, auto_fit: bool, valign: VAlign, line_spacing: f32, spacing: f32) -> Kind {
+        Kind::Text { text: text.into(), font: "Helvetica".into(), bold: true, italic: false, size, auto_fit, align: Align::Left, invert: false, underline: false, valign, line_spacing, spacing }
+    }
+
+    #[test]
+    fn text_sits_top_middle_or_bottom_of_its_box() {
+        // Box 100 × 60 pt at (10, 10): 417 × 250 px from (42, 42); one line of 14 pt text.
+        let at = |v| black_bounds(&one(text_with("Hxe", 14.0, false, v, 1.0, 0.0), 10.0, 10.0, 100.0, 60.0));
+        let (top, mid, bottom) = (at(VAlign::Top), at(VAlign::Middle), at(VAlign::Bottom));
+        assert!(top.1 < mid.1 && mid.1 < bottom.1, "{top:?} {mid:?} {bottom:?}");
+        assert!(top.1 - 42 < 20 && 42 + 250 - bottom.3 < 30, "flush with the box edges");
+        assert_eq!(top.3 - top.1, bottom.3 - bottom.1);
+        // The middle is where text always was: centred as a block.
+        assert!((2 * mid.1 as i32 - (top.1 + bottom.1) as i32).abs() <= 2, "{top:?} {mid:?} {bottom:?}");
+        // With auto_fit a text limited by width leaves room, which top and bottom use.
+        let fit = |v| black_bounds(&one(text_with("Hi", 24.0, true, v, 1.0, 0.0), 10.0, 10.0, 60.0, 100.0));
+        assert!(fit(VAlign::Top).1 < fit(VAlign::Middle).1 && fit(VAlign::Middle).1 < fit(VAlign::Bottom).1);
+    }
+
+    #[test]
+    fn line_and_letter_spacing_change_the_text_as_asked() {
+        let height = |f: f32| {
+            let b = black_bounds(&one(text_with("Hx\nHx", 12.0, false, VAlign::Top, f, 0.0), 10.0, 10.0, 100.0, 90.0));
+            b.3 - b.1
+        };
+        let (tight, normal, loose) = (height(0.7), height(1.0), height(1.6));
+        assert!(tight < normal && normal < loose, "{tight} {normal} {loose}");
+        // 12 pt = 50 px; the second line moves by 0.6 × 1.18 × 50 px.
+        assert!((loose as i32 - normal as i32 - 35).abs() <= 3, "{normal} -> {loose}");
+        let width = |s: f32| {
+            let b = black_bounds(&one(text_with("Hallo", 12.0, false, VAlign::Top, 1.0, s), 10.0, 10.0, 100.0, 30.0));
+            b.2 - b.0
+        };
+        let (narrow, plain, wide) = (width(-1.0), width(0.0), width(5.0));
+        assert!(narrow < plain && plain < wide, "{narrow} {plain} {wide}");
+        // 5 pt = 21 px between five letters: four gaps.
+        assert!((wide as i32 - plain as i32 - 4 * 21).abs() <= 6, "{plain} -> {wide}");
+        // Auto-fit still keeps the spaced text inside its box, and a larger gap makes it smaller.
+        let fitted = |s: f32| {
+            let b = one(text_with("Sekt", 24.0, true, VAlign::Middle, 1.0, s), 10.0, 10.0, 60.0, 40.0);
+            let (l, t, r, bt) = black_bounds(&b);
+            assert!(l >= 42 && r <= 42 + 250 && t >= 42 && bt <= 42 + 167, "inside the box: {l} {r} {t} {bt}");
+            bt - t
+        };
+        assert!(fitted(8.0) < fitted(0.0));
+        // Spaced, multi-line, right-aligned and underlined text still draws.
+        let mut kind = text_with("Ab\nCd", 12.0, true, VAlign::Bottom, 1.5, 2.0);
+        if let Kind::Text { align, underline, .. } = &mut kind {
+            (*align, *underline) = (Align::Right, true);
+        }
+        assert!(ink(&one(kind, 10.0, 10.0, 100.0, 50.0)) > 0);
+    }
+
+    #[test]
+    fn codes_render_crisp_and_bad_data_is_an_error_not_a_panic() {
+        // 60 × 60 pt at (10, 4): 250 dots, version 2 QR (25 modules) + 8 quiet = 7 dots per module.
+        let qr = one(Kind::Code { data: "https://example.org".into(), symbology: Symbology::Qr }, 10.0, 4.0, 60.0, 60.0);
+        let (l, t, r, b) = black_bounds(&qr);
+        assert_eq!((r - l + 1, b - t + 1), (175, 175));
+        assert_eq!(((l - 42) as i32 - (250 - 175) / 2).abs(), 0);
+        // Every black run in every row is a multiple of the module size.
+        for y in t..=b {
+            let (mut run, mut prev) = (0, false);
+            for x in l..=r + 1 {
+                let now = x <= r && px(&qr, x, y);
+                if now { run += 1 } else if prev { assert_eq!(run % 7, 0, "row {y}"); run = 0 }
+                prev = now;
+            }
+        }
+        // A barcode fills its height.
+        let bar = one(Kind::Code { data: "4006381333931".into(), symbology: Symbology::Ean13 }, 10.0, 4.0, 150.0, 30.0);
+        let (_, t, _, b) = black_bounds(&bar);
+        assert_eq!((t, b), (17, 17 + 125 - 1));
+        let mut label = Label::text("29x90", "x").unwrap();
+        for (data, symbology) in [("12345", Symbology::Ean13), ("Größe", Symbology::Code128), ("", Symbology::Qr)] {
+            label.objects[0].kind = Kind::Code { data: data.into(), symbology };
+            assert!(renderer().render(&label).is_err(), "{data}");
+        }
     }
 
     #[test]

@@ -2,6 +2,7 @@ use crate::history;
 use crate::library::Library;
 use crate::model::Label;
 use crate::ops::{self, Source};
+use crate::print::Cut;
 use crate::render::Renderer;
 use crate::settings::{self, Settings};
 use anyhow::Context;
@@ -37,6 +38,9 @@ pub struct From {
     /// Platzhalter füllen: --set inhalt=Apfelmus
     #[arg(long = "set", value_name = "FELD=WERT")]
     set: Vec<String>,
+    /// Erste Nummer für {nr} (Standard 1, sonst die der Vorlage)
+    #[arg(long, value_name = "N", allow_negative_numbers = true)]
+    start: Option<i64>,
 }
 
 #[derive(Subcommand)]
@@ -49,6 +53,9 @@ pub enum Cmd {
         from: From,
         #[arg(long, default_value_t = 1)]
         copies: u32,
+        /// Schneiden: nach jedem Etikett (each) oder erst am Ende des Auftrags (end)
+        #[arg(long, value_enum, default_value_t = Cut::Each)]
+        cut: Cut,
         /// Nur diese Seite eines PDFs (ab 1)
         #[arg(long, value_name = "N")]
         page: Option<usize>,
@@ -118,20 +125,37 @@ fn source(from: From) -> anyhow::Result<Source> {
         .iter()
         .map(|s| s.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())).with_context(|| format!("--set erwartet FELD=WERT, nicht „{s}“")))
         .collect::<anyhow::Result<_>>()?;
-    Ok(Source { template: from.template, text: from.text, file: from.file, label: None, media: from.media, values })
+    Ok(Source { template: from.template, text: from.text, file: from.file, label: None, media: from.media, values, start: from.start })
 }
 
 /// Prints each label and notes it in the history. A failed history write only warns,
 /// since the labels are already out.
-fn print_and_record(library: &Library, renderer: &mut Renderer, labels: &[Label], copies: u32) -> anyhow::Result<String> {
+fn print_and_record(library: &Library, renderer: &mut Renderer, labels: &[Label], copies: u32, cut: Cut) -> anyhow::Result<String> {
     let mut messages = Vec::new();
     for label in labels {
-        messages.push(crate::print::print(renderer, label, copies)?);
-        if let Err(e) = history::record(library, label, copies) {
+        messages.push(crate::print::print(renderer, label, copies, cut)?);
+        if let Err(e) = history::record_with(library, label, copies, cut) {
             eprintln!("Warnung: Verlauf nicht gespeichert: {e:#}");
         }
     }
     Ok(messages.join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cut_and_start_flags_parse_and_default_to_the_old_behaviour() {
+        let parse = |args: &[&str]| match Cli::try_parse_from(["openlabelr", "print", "--text", "x"].iter().chain(args)).unwrap().command {
+            Some(Cmd::Print { cut, from, copies, .. }) => (cut, from.start, copies),
+            _ => unreachable!("print"),
+        };
+        assert_eq!(parse(&[]), (Cut::Each, None, 1));
+        assert_eq!(parse(&["--cut", "end", "--copies", "5", "--start", "21"]), (Cut::End, Some(21), 5));
+        assert_eq!(parse(&["--cut", "each", "--start", "-3"]), (Cut::Each, Some(-3), 1));
+        assert!(Cli::try_parse_from(["openlabelr", "print", "--text", "x", "--cut", "never"]).is_err());
+    }
 }
 
 pub fn run(cli: Cli, command: Cmd) -> anyhow::Result<()> {
@@ -149,9 +173,9 @@ pub fn run(cli: Cli, command: Cmd) -> anyhow::Result<()> {
             let names = library.list();
             out(names.join("\n"), json!({ "templates": names }));
         }
-        Cmd::Print { from, copies, page } => {
+        Cmd::Print { from, copies, cut, page } => {
             let labels = ops::resolve_pages(&library, &source(from)?, page)?;
-            let message = print_and_record(&library, &mut renderer(), &labels, copies)?;
+            let message = print_and_record(&library, &mut renderer(), &labels, copies, cut)?;
             out(message.clone(), json!({ "result": message }));
         }
         Cmd::Render { from, out: path, page } => {
@@ -160,7 +184,7 @@ pub fn run(cli: Cli, command: Cmd) -> anyhow::Result<()> {
                 Some(_) => ops::resolve_pages(&library, &source, page)?.into_iter().next().context("keine Seite")?,
                 None => ops::resolve(&library, &source)?,
             };
-            std::fs::write(&path, renderer().render(&label)?.png()?)?;
+            std::fs::write(&path, renderer().render(&label.numbered(0))?.png()?)?;
             out(path.display().to_string(), json!({ "file": path }));
         }
         Cmd::History => {
@@ -178,7 +202,7 @@ pub fn run(cli: Cli, command: Cmd) -> anyhow::Result<()> {
                 .checked_sub(1)
                 .and_then(|i| entries.get(i))
                 .with_context(|| format!("Eintrag {n} gibt es nicht (Verlauf: {} Einträge)", entries.len()))?;
-            let message = print_and_record(&library, &mut renderer(), std::slice::from_ref(&entry.label), entry.copies)?;
+            let message = print_and_record(&library, &mut renderer(), std::slice::from_ref(&entry.label), entry.copies, entry.cut)?;
             out(message.clone(), json!({ "result": message }));
         }
         Cmd::New { name, json_file } => {

@@ -1,6 +1,7 @@
 mod ai;
 mod apple;
 mod cli;
+mod code;
 mod edit;
 mod gui;
 mod history;
