@@ -149,6 +149,61 @@ fn picture(ctx: &egui::Context, renderer: &mut Renderer, label: &Label, name: &s
     Some(upload(ctx, name, &bitmap))
 }
 
+const GRID: (usize, usize) = (64, 24);
+/// Share of ink cells that may lack ink of the other picture nearby.
+const ALIKE: f32 = 0.04;
+
+/// Coarse grid of the picture: true where a cell holds any ink.
+fn ink(bitmap: &Bitmap) -> Vec<bool> {
+    let (w, h) = (bitmap.width as usize, bitmap.height as usize);
+    let mut out = vec![false; GRID.0 * GRID.1];
+    for (i, cell) in out.iter_mut().enumerate() {
+        let (tx, ty) = (i % GRID.0, i / GRID.0);
+        let (x0, x1) = (tx * w / GRID.0, ((tx + 1) * w / GRID.0).max(tx * w / GRID.0 + 1).min(w));
+        let (y0, y1) = (ty * h / GRID.1, ((ty + 1) * h / GRID.1).max(ty * h / GRID.1 + 1).min(h));
+        let sum: u32 = (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).map(|(x, y)| bitmap.pixels[y * w + x] as u32).sum();
+        *cell = sum < 245 * ((x1 - x0) * (y1 - y0)) as u32;
+    }
+    out
+}
+
+/// True when two rendered labels look almost the same: all ink of each lies within one cell
+/// of ink of the other. Bold or a shifted pixel passes; a frame, a symbol or another line does not.
+fn alike(a: &Bitmap, b: &Bitmap) -> bool {
+    let (a, b) = (ink(a), ink(b));
+    let near = |g: &[bool], i: usize| {
+        let (x, y) = ((i % GRID.0) as isize, (i / GRID.0) as isize);
+        (-1..=1).any(|dy| (-1..=1).any(|dx| (0..GRID.0 as isize).contains(&(x + dx)) && (0..GRID.1 as isize).contains(&(y + dy)) && g[(y + dy) as usize * GRID.0 + (x + dx) as usize]))
+    };
+    let stray = |from: &[bool], to: &[bool]| (0..from.len()).filter(|&i| from[i] && !near(to, i)).count();
+    let total = a.iter().chain(&b).filter(|c| **c).count().max(1);
+    ((stray(&a, &b) + stray(&b, &a)) as f32 / total as f32) < ALIKE
+}
+
+/// What a label holds, as a tile name: "KI: Symbol + Rahmen", "KI: zwei Zeilen", "KI: Text".
+fn describe(label: &Label) -> String {
+    let has = |f: fn(&Kind) -> bool| label.objects.iter().any(|o| f(&o.kind));
+    let lines: usize = label.objects.iter().map(|o| if let Kind::Text { text, .. } = &o.kind { text.lines().filter(|l| !l.trim().is_empty()).count() } else { 0 }).sum();
+    let mut parts: Vec<String> = [(has(|k| matches!(k, Kind::Symbol { .. })), "Symbol"), (has(|k| matches!(k, Kind::Image { .. })), "Bild"), (has(|k| matches!(k, Kind::Rect { .. })), "Rahmen")]
+        .into_iter()
+        .filter_map(|(on, name)| on.then(|| name.to_string()))
+        .collect();
+    match lines {
+        0 | 1 if parts.is_empty() => parts.push("Text".into()),
+        0 | 1 => {}
+        2 => parts.push("zwei Zeilen".into()),
+        3 => parts.push("drei Zeilen".into()),
+        n => parts.push(format!("{n} Zeilen")),
+    }
+    format!("KI: {}", parts.join(" + "))
+}
+
+/// `name`, or `name 2`, `name 3` … when a tile already carries it.
+fn unique_name(tiles: &[Tile], name: String) -> String {
+    let taken = |n: &str| tiles.iter().any(|t| t.source == n);
+    (1..).map(|n| if n == 1 { name.clone() } else { format!("{name} {n}") }).find(|n| !taken(n)).unwrap_or(name)
+}
+
 /// A clickable picture on white paper, fitted into `room`.
 fn thumbnail(ui: &mut egui::Ui, texture: &egui::TextureHandle, room: egui::Vec2, selected: bool) -> egui::Response {
     let (area, response) = ui.allocate_exact_size(room, egui::Sense::click());
@@ -272,7 +327,7 @@ impl App {
             name: String::new(),
             label: new_label("29x90"),
             values: BTreeMap::new(),
-            selected: Some(0),
+            selected: None,
             copies: 1,
             series: false,
             notice: None,
@@ -314,7 +369,7 @@ impl App {
             grab: None,
             guides: Vec::new(),
             edits: History::new(UNDO_STEPS),
-            mark: Snap { label: new_label("29x90"), values: BTreeMap::new(), name: String::new(), selected: Some(0), adopted: new_label("29x90"), preferred: String::new() },
+            mark: Snap { label: new_label("29x90"), values: BTreeMap::new(), name: String::new(), selected: None, adopted: new_label("29x90"), preferred: String::new() },
             gesture_open: false,
             last_edit: None,
         };
@@ -404,9 +459,16 @@ impl App {
         !ctx.text_edit_focused() || id == egui::Id::new(LABEL_TEXT) || self.label.fields().iter().any(|f| id == value_id(f))
     }
 
-    /// The object whose text the editor shows: the selected one, else the first text.
+    /// The object whose text a series splits into lines: the selected one, else the first text.
     fn text_target(&self) -> Option<usize> {
         self.selected.or_else(|| self.label.objects.iter().position(|o| matches!(o.kind, Kind::Text { .. })))
+    }
+
+    /// The text object the field below the label edits: the selected one, or with a series
+    /// the first text, since that field is the only place for several lines.
+    fn shown_text(&self) -> Option<usize> {
+        let is_text = |i: &usize| self.label.objects.get(*i).is_some_and(|o| matches!(o.kind, Kind::Text { .. }));
+        self.selected.filter(is_text).or_else(|| if self.series && self.label.fields().is_empty() { (0..self.label.objects.len()).find(|i| is_text(i)) } else { None })
     }
 
     fn add_object(&mut self, object: Object) {
@@ -619,9 +681,7 @@ impl App {
                     // A refusal or error just means no extra tiles.
                     if let (true, Ok(p)) = (current, result) {
                         for s in suggest::from_parts(&p.title, &p.detail, crate::apple::symbol_code(&p.symbol), &self.label.media) {
-                            if self.tiles.iter().all(|t| t.label != s.label) {
-                                self.tiles.push(Tile::new(format!("Apple: {}", s.source), APPLE, s.label));
-                            }
+                            self.offer(|_| format!("Apple: {}", s.source), APPLE, s.label.clone());
                         }
                         self.settle();
                     }
@@ -652,6 +712,17 @@ impl App {
         });
     }
 
+    /// Add a suggestion unless an existing tile looks almost the same.
+    fn offer(&mut self, source: impl FnOnce(&[Tile]) -> String, rank: u8, label: Label) {
+        let Ok(bitmap) = self.renderer.render(&label.filled(&BTreeMap::new(), &today())) else { return };
+        let renderer = &mut self.renderer;
+        let same = self.tiles.iter().any(|t| renderer.render(&t.label.filled(&BTreeMap::new(), &today())).is_ok_and(|b| alike(&b, &bitmap)));
+        if !same {
+            let name = source(&self.tiles);
+            self.tiles.push(Tile::new(name, rank, label));
+        }
+    }
+
     /// Collect finished AI answers and start the next request when typing paused.
     fn poll_ai(&mut self, ctx: &egui::Context) {
         if let Some((asked, job)) = &self.ai_job {
@@ -664,7 +735,10 @@ impl App {
                         match result {
                             Ok(labels) => {
                                 self.ai_down = false;
-                                self.tiles.extend(labels.into_iter().enumerate().map(|(n, label)| Tile::new(format!("KI {}", n + 1), AI, label)));
+                                for label in labels {
+                                    let name = describe(&label);
+                                    self.offer(|tiles| unique_name(tiles, name), AI, label);
+                                }
                                 self.settle();
                             }
                             Err(e) => self.ai_failed(&e),
@@ -758,7 +832,7 @@ impl App {
         self.label = label;
         self.name = name;
         self.values.clear();
-        self.selected = Some(self.label.objects.iter().position(|o| matches!(o.kind, Kind::Text { .. })).unwrap_or(0));
+        self.selected = None;
         self.series = false;
         self.pages.clear();
         self.only_page = false;
@@ -1047,7 +1121,7 @@ impl App {
         self.page = page;
         self.label = self.pages[page].clone();
         self.adopted = self.label.clone();
-        self.selected = Some(0);
+        self.selected = None;
         self.reset_edits();
     }
 
@@ -1083,12 +1157,6 @@ impl App {
                 self.cancel_print("Druck abgebrochen, weil sich die Auswahl geändert hat");
             }
         });
-        let note = if self.only_page {
-            format!("Gedruckt wird nur Seite {}.", self.page + 1)
-        } else {
-            format!("Drucken druckt alle {total} Seiten, jede {} Mal.", self.copies)
-        };
-        ui.label(egui::RichText::new(note).strong().color(ui.visuals().hyperlink_color));
         if let Some(page) = goto {
             self.goto_page(page);
         }
@@ -1361,6 +1429,53 @@ impl App {
             ui.painter().circle_filled(dot.center(), 5.0, color);
             ui.label(text);
         });
+        if self.printer_ok == Some(false) {
+            ui.small("QL-700 einschalten und per USB anschließen.");
+        }
+    }
+
+    /// Copies, series and the big print button, directly below the preview.
+    fn print_row(&mut self, ui: &mut egui::Ui) {
+        let waiting = self.armed.is_some();
+        let connected = self.printer_ok != Some(false);
+        let busy = self.printing.is_some();
+        let text = if busy {
+            "Druckt …".to_string()
+        } else if waiting {
+            "Abbrechen  (Esc)".into()
+        } else if self.pages.len() > 1 && !self.only_page {
+            format!("Alle {} Seiten drucken  (Enter)", self.pages.len())
+        } else {
+            "Drucken  (Enter)".into()
+        };
+        let enabled = connected && !busy;
+        let mut clicked = false;
+        ui.horizontal(|ui| {
+            let side = 240.0;
+            let mut button = egui::Button::new(egui::RichText::new(text).size(18.0).strong().color(egui::Color32::WHITE)).min_size(egui::vec2((ui.available_width() - side).max(160.0), 40.0));
+            if enabled {
+                button = button.fill(BLUE);
+            }
+            clicked = ui.add_enabled(enabled, button).clicked();
+            ui.label("Anzahl");
+            ui.add(egui::DragValue::new(&mut self.copies).range(1..=crate::print::MAX_COPIES));
+            ui.checkbox(&mut self.series, "Serie").on_hover_text("Je Zeile ein Etikett");
+        });
+        if self.pages.len() > 1 {
+            let note = if self.only_page {
+                format!("Gedruckt wird nur Seite {}.", self.page + 1)
+            } else {
+                format!("Drucken druckt alle {} Seiten, jede {} Mal.", self.pages.len(), self.copies)
+            };
+            ui.label(egui::RichText::new(note).strong().color(ui.visuals().hyperlink_color));
+        }
+        if clicked {
+            if waiting {
+                self.cancel_print("Druck abgebrochen");
+            } else {
+                self.request_print(ui.ctx());
+            }
+        }
     }
 
     fn properties_panel(&mut self, ui: &mut egui::Ui) {
@@ -1441,38 +1556,6 @@ impl App {
                 }
             }
         });
-
-        ui.separator();
-        ui.horizontal(|ui| {
-            ui.label("Anzahl");
-            ui.add(egui::DragValue::new(&mut self.copies).range(1..=crate::print::MAX_COPIES));
-        });
-        ui.checkbox(&mut self.series, "Serie: je Zeile ein Etikett");
-        let waiting = self.armed.is_some();
-        let connected = self.printer_ok != Some(false);
-        let busy = self.printing.is_some();
-        let text = if busy {
-            "Druckt …".to_string()
-        } else if waiting {
-            "Abbrechen  (Esc)".into()
-        } else if !connected {
-            "Drucker nicht verbunden".into()
-        } else if self.pages.len() > 1 && !self.only_page {
-            format!("Alle {} Seiten drucken  (Enter)", self.pages.len())
-        } else {
-            "Drucken  (Enter)".into()
-        };
-        let clicked = ui.add_enabled(connected && !busy, egui::Button::new(text).min_size(egui::vec2(ui.available_width(), 34.0))).clicked();
-        if !connected {
-            ui.small("QL-700 einschalten und per USB anschließen.");
-        }
-        if clicked {
-            if waiting {
-                self.cancel_print("Druck abgebrochen");
-            } else {
-                self.request_print(ui.ctx());
-            }
-        }
 
         ui.separator();
         ui.collapsing("KI-Einstellungen", |ui| {
@@ -1667,10 +1750,12 @@ impl App {
             let field = ui.add(
                 egui::TextEdit::singleline(&mut self.change)
                     .hint_text("Ändern lassen: „größer“, „mit Rahmen“, „anderes Symbol“…")
-                    .desired_width(ui.available_width() - 30.0),
+                    .desired_width(ui.available_width() - 100.0),
             );
             let enter = ui.input(|i| i.key_pressed(Key::Enter));
-            if field.lost_focus() && enter && !self.change.trim().is_empty() && self.change_job.is_none() {
+            let ready = !self.change.trim().is_empty() && self.change_job.is_none();
+            let clicked = ui.add_enabled(ready, egui::Button::new("Ändern")).clicked();
+            if (field.lost_focus() && enter && ready) || clicked {
                 self.ask_change(ui.ctx());
             }
             if self.change_job.is_some() {
@@ -1840,11 +1925,10 @@ impl App {
         self.pager(ui);
     }
 
-    /// One fixed-height place for the countdown and for messages, so nothing jumps.
+    /// The countdown and messages, right below the print row; no space is kept when idle.
     fn status_strip(&mut self, ui: &mut egui::Ui) {
         let mut cancel = false;
-        ui.allocate_ui(egui::vec2(ui.available_width(), 38.0), |ui| {
-            ui.set_min_height(38.0);
+        ui.scope(|ui| {
             if let Some(armed) = &self.armed {
                 let secs = armed.deadline.saturating_duration_since(Instant::now()).as_secs_f32().ceil() as u32;
                 egui::Frame::new().fill(egui::Color32::from_rgb(200, 90, 0)).corner_radius(6.0).inner_margin(egui::Margin::symmetric(10, 4)).show(ui, |ui| {
@@ -1906,7 +1990,10 @@ impl App {
             }
             print |= enter && r.has_focus();
         }
-        let target = self.text_target();
+        let target = self.shown_text();
+        if target.is_none() && fields.is_empty() {
+            self.focus_text = false;
+        }
         if let Some(Kind::Text { text, .. }) = target.and_then(|i| self.label.objects.get_mut(i)).map(|o| &mut o.kind) {
             ui.horizontal(|ui| {
                 let title = if fields.is_empty() { "Text auf dem Etikett (Shift+Enter: neue Zeile)" } else { "Vorlagentext" };
@@ -1969,6 +2056,7 @@ impl eframe::App for App {
             self.compose(ui);
             ui.separator();
             self.canvas(ui);
+            self.print_row(ui);
             self.status_strip(ui);
             self.change_row(ui);
             self.editor(ui);
@@ -2050,6 +2138,7 @@ mod tests {
     fn typing_replaces_template_text_and_enter_prints() {
         let mut app = app("editor");
         app.show(new_label("29x90"), "Gläser".into());
+        app.selected = Some(0);
         let ctx = egui::Context::default();
         let none = Modifiers::NONE;
         let run = |app: &mut App, modifiers, events| frame(&ctx, modifiers, events, |ui| app.editor(ui));
@@ -2389,6 +2478,82 @@ mod tests {
         }
     }
 
+    fn text_label(lines: &str, bold: bool) -> Label {
+        let mut label = new_label("29x90");
+        if let Kind::Text { text, bold: b, .. } = &mut label.objects[0].kind {
+            *text = lines.into();
+            *b = bold;
+        }
+        label
+    }
+
+    fn looks(renderer: &mut Renderer, label: &Label) -> Bitmap {
+        renderer.render(label).unwrap()
+    }
+
+    #[test]
+    fn pictures_that_show_nothing_new_are_alike() {
+        let mut r = app("alike").renderer;
+        let plain = looks(&mut r, &text_label("Erdbeermarmelade", false));
+        assert!(alike(&plain, &looks(&mut r, &text_label("Erdbeermarmelade", true))), "bold alone is no news");
+        let mut framed = text_label("Erdbeermarmelade", false);
+        framed.objects.push(Object { x: 1.0, y: 1.0, w: 200.0, h: 40.0, rotation: 0.0, kind: Kind::Rect { stroke: 1.5, radius: 4.0 } });
+        assert!(!alike(&plain, &looks(&mut r, &framed)), "a frame is different");
+        assert!(!alike(&plain, &looks(&mut r, &text_label("Erdbeermarmelade\n2026", false))), "an extra line is different");
+        let mut symbol = text_label("Erdbeermarmelade", false);
+        symbol.objects[0].x = 40.0;
+        symbol.objects[0].w = 150.0;
+        symbol.objects.push(Object { x: 4.0, y: 4.0, w: 30.0, h: 30.0, rotation: 0.0, kind: Kind::Symbol { font: symbols::FONT.into(), code: symbols::SYMBOLS[0].0 } });
+        assert!(!alike(&plain, &looks(&mut r, &symbol)), "a symbol is different");
+    }
+
+    #[test]
+    fn ai_tiles_are_named_by_content_and_duplicates_dropped() {
+        let mut app = app("ai-names");
+        app.tiles.push(Tile::new("Vorlage x".into(), LAYOUT, text_label("Erdbeermarmelade", false)));
+        let mut framed = text_label("Erdbeermarmelade", false);
+        framed.objects.push(Object { x: 1.0, y: 1.0, w: 200.0, h: 40.0, rotation: 0.0, kind: Kind::Rect { stroke: 1.5, radius: 4.0 } });
+        assert_eq!(describe(&framed), "KI: Rahmen");
+        assert_eq!(describe(&text_label("a", false)), "KI: Text");
+        assert_eq!(describe(&text_label("a\nb", false)), "KI: zwei Zeilen");
+        let mut both = framed.clone();
+        both.objects.push(Object { x: 4.0, y: 4.0, w: 30.0, h: 30.0, rotation: 0.0, kind: Kind::Symbol { font: symbols::FONT.into(), code: symbols::SYMBOLS[0].0 } });
+        assert_eq!(describe(&both), "KI: Symbol + Rahmen");
+        for label in [text_label("Erdbeermarmelade", true), framed.clone(), framed.clone(), text_label("Erdbeermarmelade\n2026", false)] {
+            let name = describe(&label);
+            app.offer(|tiles| unique_name(tiles, name), AI, label);
+        }
+        let names: Vec<&str> = app.tiles.iter().map(|t| t.source.as_str()).collect();
+        assert_eq!(names, ["Vorlage x", "KI: Rahmen", "KI: zwei Zeilen"], "the bold copy and the second frame are dropped");
+        app.offer(|tiles| unique_name(tiles, "KI: Rahmen".into()), AI, text_label("a\nb\nc", false));
+        assert_eq!(app.tiles.last().unwrap().source, "KI: Rahmen 2");
+    }
+
+    #[test]
+    fn nothing_is_selected_until_clicked_and_the_text_field_follows() {
+        let mut app = app("no-selection");
+        assert_eq!((app.selected, app.shown_text()), (None, None));
+        app.input = "Erdbeermarmelade".into();
+        app.input_changed();
+        assert_eq!((app.selected, app.shown_text()), (None, None), "adopting a suggestion selects nothing");
+        app.choose(0);
+        assert_eq!(app.selected, None);
+        app.apply_key(KeyAction::Delete);
+        app.apply_key(KeyAction::Nudge(egui::vec2(1.0, 0.0)));
+        assert_eq!(app.selected, None);
+        app.selected = Some(0);
+        assert_eq!(app.shown_text(), Some(0));
+        let mut framed = text_label("x", false);
+        framed.objects.push(Object { x: 1.0, y: 1.0, w: 20.0, h: 20.0, rotation: 0.0, kind: Kind::Rect { stroke: 1.5, radius: 4.0 } });
+        app.show(framed, String::new());
+        app.selected = Some(1);
+        assert_eq!(app.shown_text(), None, "a frame has no text field");
+        app.show(new_label("29x90"), String::new());
+        assert_eq!(app.selected, None);
+        app.series = true;
+        assert_eq!(app.shown_text(), Some(0), "a series needs the field for its lines");
+    }
+
     #[test]
     fn a_drag_is_one_undo_step() {
         let mut app = app("undo-drag");
@@ -2473,6 +2638,7 @@ mod tests {
     #[test]
     fn command_z_and_shift_command_z_undo_and_redo_in_the_label_text() {
         let mut app = app("undo-keys");
+        app.selected = Some(0);
         let ctx = egui::Context::default();
         let none = Modifiers::NONE;
         let run = |app: &mut App, modifiers, events| {
