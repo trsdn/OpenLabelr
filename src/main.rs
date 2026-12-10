@@ -6,6 +6,7 @@ mod gui;
 mod history;
 mod lbx;
 mod library;
+mod menu;
 mod mcp;
 mod model;
 mod ops;

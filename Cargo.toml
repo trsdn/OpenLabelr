@@ -14,6 +14,7 @@ dirs = "7.0.0"
 eframe = "0.35.0"
 image = "0.25"
 keyring = { version = "3", features = ["apple-native"] }
+muda = "0.22.2"
 rfd = "0.18.0"
 roxmltree = "0.21.2"
 serde = { version = "1.0.229", features = ["derive"] }

@@ -93,6 +93,19 @@ impl Library {
         std::fs::remove_file(self.path(name)?).with_context(|| format!("Vorlage „{name}“ nicht gelöscht"))
     }
 
+    /// Give a template another name; an existing template is never overwritten.
+    /// Returns the name as stored.
+    pub fn rename(&self, old: &str, new: &str) -> anyhow::Result<String> {
+        let (from, to) = (self.path(old)?, self.path(new)?);
+        anyhow::ensure!(from.exists(), "Vorlage „{old}“ nicht gefunden");
+        let clean = safe_name(new)?;
+        // A change of letter case alone is the same file on a case-insensitive disk.
+        let same_file = safe_name(old)?.to_lowercase() == clean.to_lowercase();
+        anyhow::ensure!(same_file || !to.exists(), "Eine Vorlage „{clean}“ gibt es schon");
+        std::fs::rename(&from, &to).with_context(|| format!("Vorlage „{old}“ nicht umbenannt"))?;
+        Ok(clean)
+    }
+
     /// Store picture bytes under a content hash and return the file name.
     pub fn add_image_bytes(&self, bytes: &[u8], extension: &str) -> anyhow::Result<String> {
         let mut hasher = DefaultHasher::new();
@@ -222,6 +235,25 @@ mod tests {
         assert_eq!(lib.load("Gläser").unwrap(), label);
         lib.delete("Gläser").unwrap();
         assert!(lib.list().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rename_keeps_content_and_refuses_to_overwrite() {
+        let dir = std::env::temp_dir().join(format!("ol-lib-rename-{}", std::process::id()));
+        let lib = Library::new(&dir);
+        let (a, b) = (Label::text("29x90", "A").unwrap(), Label::text("29x90", "B").unwrap());
+        lib.save("Alt", &a).unwrap();
+        lib.save("Belegt", &b).unwrap();
+        assert_eq!(lib.rename("Alt", " Neu/1 ").unwrap(), "Neu-1");
+        assert_eq!(lib.list(), ["Belegt", "Neu-1"]);
+        assert_eq!(lib.load("Neu-1").unwrap(), a);
+        let err = lib.rename("Neu-1", "Belegt").unwrap_err().to_string();
+        assert!(err.contains("gibt es schon"), "{err}");
+        assert_eq!(lib.load("Belegt").unwrap(), b, "the other template stays untouched");
+        assert!(lib.rename("Neu-1", "  ").is_err());
+        assert!(lib.rename("Fehlt", "X").is_err());
+        assert_eq!(lib.rename("Neu-1", "neu-1").unwrap(), "neu-1", "case-only change is allowed");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

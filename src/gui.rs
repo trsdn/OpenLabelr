@@ -1,6 +1,7 @@
 //! One window: type what the label is for, pick a finished suggestion or edit it,
 //! press Enter. Templates left, print settings right.
 
+use crate::menu::Command;
 use crate::edit::{self, Corner, EditKey, Guide, History, KeyAction, Targets};
 use crate::history;
 use crate::library::Library;
@@ -33,6 +34,12 @@ const CANVAS_ID: &str = "canvas";
 const SNAP_PX: f32 = 6.0;
 const HANDLE_PX: f32 = 10.0;
 const GUIDE: egui::Color32 = egui::Color32::from_rgb(235, 60, 140);
+/// Room kept for the status strip, so nothing above it moves when it fills.
+/// Template column: every cell is this high, and the hover picture this wide.
+const THUMB_HEIGHT: f32 = 52.0;
+const CAPTION_HEIGHT: f32 = 18.0;
+const PREVIEW_WIDTH: f32 = 420.0;
+const STATUS_HEIGHT: f32 = 44.0;
 const TILE: egui::Vec2 = egui::vec2(200.0, 76.0);
 const BLUE: egui::Color32 = egui::Color32::from_rgb(0, 122, 255);
 const RED: egui::Color32 = egui::Color32::from_rgb(220, 60, 50);
@@ -46,7 +53,12 @@ pub fn run(start: Option<String>) -> anyhow::Result<()> {
     eframe::run_native("OpenLabelr", options, Box::new(move |cc| {
         // Follow the macOS appearance (this is egui's default; stated so it stays so).
         cc.egui_ctx.set_theme(egui::ThemePreference::System);
+        // The title bar follows it too (winit would, unless a theme was forced).
+        cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(egui::SystemTheme::SystemDefault));
         let mut app = App::new();
+        let ctx = cc.egui_ctx.clone();
+        // Without the menu bar the keyboard shortcuts still work.
+        app.menu = crate::menu::install(move || ctx.request_repaint()).map_err(|e| eprintln!("Menüleiste: {e}")).ok();
         if let Some(text) = start {
             app.input = text;
             app.input_changed();
@@ -180,6 +192,46 @@ fn alike(a: &Bitmap, b: &Bitmap) -> bool {
     ((stray(&a, &b) + stray(&b, &a)) as f32 / total as f32) < ALIKE
 }
 
+/// Share of the label's width/height that centres may differ by, and of an object's size that its size may differ by.
+const SHIFT: f32 = 0.15;
+const RESIZE: f32 = 0.35;
+
+/// True when two labels are the same layout up to small shifts and size changes: same medium
+/// and orientation, and every object has a partner of the same kind and content (text, symbol
+/// code, image) nearby. Bold, font, size and alignment do not count; an extra frame does.
+/// `canvas` is the label's size in points.
+fn structure_alike(a: &Label, b: &Label, canvas: (f32, f32)) -> bool {
+    fn same_content(a: &Kind, b: &Kind) -> bool {
+        match (a, b) {
+            (Kind::Text { text: x, .. }, Kind::Text { text: y, .. }) => x.trim() == y.trim(),
+            (Kind::Image { file: x }, Kind::Image { file: y }) => x == y,
+            (Kind::Symbol { code: x, .. }, Kind::Symbol { code: y, .. }) => x == y,
+            (Kind::Rect { .. }, Kind::Rect { .. }) => true,
+            _ => false,
+        }
+    }
+    let near = |p: &Object, q: &Object| {
+        let (dx, dy) = ((p.x + p.w / 2.0 - q.x - q.w / 2.0).abs(), (p.y + p.h / 2.0 - q.y - q.h / 2.0).abs());
+        let close = |d: f32, of: f32| d <= RESIZE * of;
+        dx < SHIFT * canvas.0 && dy < SHIFT * canvas.1 && close((p.w - q.w).abs(), p.w.max(q.w)) && close((p.h - q.h).abs(), p.h.max(q.h)) && same_content(&p.kind, &q.kind)
+    };
+    // Few objects, so a plain search over pairings is enough.
+    fn pair(a: &[Object], b: &[Object], taken: &mut Vec<bool>, near: &dyn Fn(&Object, &Object) -> bool) -> bool {
+        let Some((first, rest)) = a.split_first() else { return true };
+        for j in 0..b.len() {
+            if !taken[j] && near(first, &b[j]) {
+                taken[j] = true;
+                if pair(rest, b, taken, near) {
+                    return true;
+                }
+                taken[j] = false;
+            }
+        }
+        false
+    }
+    a.media == b.media && a.orientation == b.orientation && a.objects.len() == b.objects.len() && pair(&a.objects, &b.objects, &mut vec![false; b.objects.len()], &near)
+}
+
 /// What a label holds, as a tile name: "KI: Symbol + Rahmen", "KI: zwei Zeilen", "KI: Text".
 fn describe(label: &Label) -> String {
     let has = |f: fn(&Kind) -> bool| label.objects.iter().any(|o| f(&o.kind));
@@ -219,6 +271,14 @@ fn thumbnail(ui: &mut egui::Ui, texture: &egui::TextureHandle, room: egui::Vec2,
         painter.rect_stroke(rect.expand(3.0), 4.0, egui::Stroke::new(3.0, egui::Color32::from_rgb(0, 122, 255)), egui::StrokeKind::Outside);
     }
     response
+}
+
+/// The context-menu entry that starts renaming a template.
+fn rename_item(ui: &mut egui::Ui, name: &str, start: &mut Option<String>) {
+    if ui.button("Umbenennen").clicked() {
+        *start = Some(name.to_string());
+        ui.close();
+    }
 }
 
 /// A length held in points, shown and edited in millimetres with one decimal.
@@ -268,6 +328,11 @@ struct App {
     templates: Vec<String>,
     search: String,
     name: String,
+    /// Template being renamed (old name, text so far), and whether its field still wants focus.
+    renaming: Option<(String, String)>,
+    focus_rename: bool,
+    /// Commands chosen in the native menu bar.
+    menu: Option<mpsc::Receiver<Command>>,
     label: Label,
     values: BTreeMap<String, String>,
     selected: Option<usize>,
@@ -325,6 +390,9 @@ impl App {
             settings: Settings::load(),
             search: String::new(),
             name: String::new(),
+            renaming: None,
+            focus_rename: false,
+            menu: None,
             label: new_label("29x90"),
             values: BTreeMap::new(),
             selected: None,
@@ -712,11 +780,14 @@ impl App {
         });
     }
 
-    /// Add a suggestion unless an existing tile looks almost the same.
+    /// Add a suggestion unless an existing tile looks or is laid out almost the same.
     fn offer(&mut self, source: impl FnOnce(&[Tile]) -> String, rank: u8, label: Label) {
         let Ok(bitmap) = self.renderer.render(&label.filled(&BTreeMap::new(), &today())) else { return };
         let renderer = &mut self.renderer;
-        let same = self.tiles.iter().any(|t| renderer.render(&t.label.filled(&BTreeMap::new(), &today())).is_ok_and(|b| alike(&b, &bitmap)));
+        let (shown, canvas) = (label.filled(&BTreeMap::new(), &today()), renderer.canvas_pt(&label).unwrap_or((200.0, 70.0)));
+        let same = self.tiles.iter().any(|t| {
+            renderer.render(&t.label.filled(&BTreeMap::new(), &today())).is_ok_and(|b| alike(&b, &bitmap)) || structure_alike(&t.label.filled(&BTreeMap::new(), &today()), &shown, canvas)
+        });
         if !same {
             let name = source(&self.tiles);
             self.tiles.push(Tile::new(name, rank, label));
@@ -1184,11 +1255,7 @@ impl App {
                 self.new_blank();
             }
             if ui.button("Importieren…").clicked() {
-                if let Some(files) = rfd::FileDialog::new().add_filter("Vorlagen, Bilder, PDF", &["lbx", "png", "jpg", "jpeg", "bmp", "gif", "pdf"]).pick_files() {
-                    for file in files {
-                        self.open_file(&file);
-                    }
-                }
+                self.import();
             }
         });
         ui.separator();
@@ -1196,6 +1263,8 @@ impl App {
         let found: Vec<&(String, Label)> = self.stored.iter().filter(|(n, _)| n.to_lowercase().contains(&needle)).collect();
         let cell = ((ui.available_width() - ui.spacing().item_spacing.x) / 2.0).floor();
         let mut chosen = None;
+        let mut start = None;
+        let mut finish = None;
         egui::ScrollArea::vertical().show(ui, |ui| {
             for row in found.chunks(2) {
                 ui.horizontal(|ui| {
@@ -1208,26 +1277,82 @@ impl App {
                         let selected = *name == self.name;
                         ui.vertical(|ui| {
                             ui.set_width(cell);
-                            if let Some(texture) = self.thumbnails.get(name) {
-                                let r = thumbnail(ui, texture, egui::vec2(cell, 52.0), selected).on_hover_text(name);
-                                if r.clicked() {
-                                    chosen = Some(name.clone());
-                                }
-                            }
-                            let r = ui.add(egui::Label::new(egui::RichText::new(name).small().strong().color(if selected { BLUE } else { ui.visuals().text_color() })).truncate().sense(egui::Sense::click()));
-                            if r.on_hover_text(name).clicked() {
+                            ui.set_min_height(THUMB_HEIGHT + CAPTION_HEIGHT + ui.spacing().item_spacing.y);
+                            let room = egui::vec2(cell, THUMB_HEIGHT);
+                            let r = match self.thumbnails.get(name) {
+                                Some(texture) => thumbnail(ui, texture, room, selected).on_hover_ui(|ui| {
+                                    let size = texture.size_vec2();
+                                    ui.add(egui::Image::new((texture.id(), size * (PREVIEW_WIDTH / size.x).min(PREVIEW_WIDTH / size.y))));
+                                    ui.label(name);
+                                }),
+                                None => ui.allocate_response(room, egui::Sense::click()),
+                            };
+                            if r.clicked() {
                                 chosen = Some(name.clone());
+                            }
+                            r.context_menu(|ui| rename_item(ui, name, &mut start));
+                            if let Some((_, text)) = self.renaming.as_mut().filter(|(old, _)| old == name) {
+                                let edit = ui.add(egui::TextEdit::singleline(text).id(egui::Id::new(("rename", name))).desired_width(cell));
+                                if std::mem::take(&mut self.focus_rename) {
+                                    edit.request_focus();
+                                }
+                                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                                finish = if enter {
+                                    Some(Some((name.clone(), text.clone())))
+                                } else if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) || (edit.lost_focus() && !self.focus_rename) {
+                                    Some(None)
+                                } else {
+                                    None
+                                };
+                            } else {
+                                ui.allocate_ui(egui::vec2(cell, CAPTION_HEIGHT), |ui| {
+                                    let r = ui.add(egui::Label::new(egui::RichText::new(name).small().strong().color(if selected { BLUE } else { ui.visuals().text_color() })).truncate().sense(egui::Sense::click()));
+                                    let r = r.on_hover_text(format!("{name}\nDoppelklick benennt um"));
+                                    if r.double_clicked() {
+                                        start = Some(name.clone());
+                                    } else if r.clicked() {
+                                        chosen = Some(name.clone());
+                                    }
+                                    r.context_menu(|ui| rename_item(ui, name, &mut start));
+                                });
                             }
                         });
                     }
                 });
             }
         });
+        if let Some(name) = start {
+            self.renaming = Some((name.clone(), name));
+            self.focus_rename = true;
+        }
+        match finish {
+            Some(Some((old, new))) => self.rename_template(&old, &new),
+            Some(None) => self.renaming = None,
+            None => {}
+        }
         if let Some(name) = chosen {
             let result = self.library.load(&name);
             if let Some(label) = self.report(result) {
                 self.load_label(label, name);
             }
+        }
+    }
+
+    /// Rename a stored template and keep the loaded name in step.
+    fn rename_template(&mut self, old: &str, new: &str) {
+        self.renaming = None;
+        if new.trim() == old {
+            return;
+        }
+        let result = self.library.rename(old, new);
+        if let Some(name) = self.report(result) {
+            for current in [&mut self.name, &mut self.mark.name] {
+                if current == old {
+                    *current = name.clone();
+                }
+            }
+            self.refresh();
+            self.ok(format!("Umbenannt in „{name}“"));
         }
     }
 
@@ -1459,7 +1584,7 @@ impl App {
             clicked = ui.add_enabled(enabled, button).clicked();
             ui.label("Anzahl");
             ui.add(egui::DragValue::new(&mut self.copies).range(1..=crate::print::MAX_COPIES));
-            ui.checkbox(&mut self.series, "Serie").on_hover_text("Je Zeile ein Etikett");
+            ui.checkbox(&mut self.series, "Serie").on_hover_text("Jede Zeile des Textes wird ein eigenes Etikett – drei Zeilen ergeben drei Etiketten.");
         });
         if self.pages.len() > 1 {
             let note = if self.only_page {
@@ -1610,34 +1735,55 @@ impl App {
     }
 
     /// ⌘S save, ⌘N new, ⌘P print, ⌘F search templates, ⌘1 and ⌘2 switch the side tab,
-    /// ⌘Z and ⇧⌘Z undo and redo.
+    /// ⌘Z and ⇧⌘Z undo and redo. The menu bar runs the same commands.
     fn shortcuts(&mut self, ui: &egui::Ui) {
         let shortcut = |key| ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, key));
+        let mut commands = Vec::new();
         if self.owns_undo(ui.ctx()) {
             // Redo first: ⌘Z also matches while Shift is held.
             if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)) {
-                self.redo();
+                commands.push(Command::Redo);
             } else if shortcut(Key::Z) {
-                self.undo();
+                commands.push(Command::Undo);
             }
         }
-        let (save, new, print, find, templates, history) =
-            (shortcut(Key::S), shortcut(Key::N), shortcut(Key::P), shortcut(Key::F), shortcut(Key::Num1), shortcut(Key::Num2));
-        if save {
-            self.save();
+        for (key, command) in [(Key::S, Command::Save), (Key::N, Command::New), (Key::P, Command::Print), (Key::F, Command::Find), (Key::Num1, Command::Templates), (Key::Num2, Command::History)] {
+            if shortcut(key) {
+                commands.push(command);
+            }
         }
-        if new {
-            self.new_blank();
+        commands.extend(self.menu.iter().flat_map(|rx| rx.try_iter()));
+        for command in commands {
+            self.run_command(ui.ctx(), command);
         }
-        if print {
-            self.request_print(ui.ctx());
+    }
+
+    /// What a shortcut or a menu item does.
+    fn run_command(&mut self, ctx: &egui::Context, command: Command) {
+        match command {
+            Command::New => self.new_blank(),
+            Command::Import => self.import(),
+            Command::Save => self.save(),
+            Command::Print => self.request_print(ctx),
+            Command::Undo if self.owns_undo(ctx) => self.undo(),
+            Command::Redo if self.owns_undo(ctx) => self.redo(),
+            Command::Undo | Command::Redo => {}
+            Command::Duplicate => self.apply_key(KeyAction::Duplicate),
+            Command::Paste => self.paste(),
+            Command::Templates | Command::Find => {
+                self.tab = Tab::Templates;
+                self.focus_search = command == Command::Find;
+            }
+            Command::History => self.tab = Tab::History,
+            Command::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
         }
-        if find || templates {
-            self.tab = Tab::Templates;
-            self.focus_search = find;
-        }
-        if history {
-            self.tab = Tab::History;
+    }
+
+    fn import(&mut self) {
+        if let Some(files) = rfd::FileDialog::new().add_filter("Vorlagen, Bilder, PDF", &["lbx", "png", "jpg", "jpeg", "bmp", "gif", "pdf"]).pick_files() {
+            for file in files {
+                self.open_file(&file);
+            }
         }
     }
 
@@ -1735,7 +1881,7 @@ impl App {
                 });
             }
         });
-        ui.small("Pfeil hoch/runter oder Klick wählt · Enter druckt nach 2 s · ⌘S speichert als Vorlage");
+        ui.label(egui::RichText::new("Pfeil hoch/runter oder Klick wählt · Enter druckt nach 2 s · ⌘S speichert als Vorlage").weak());
         if let Some(i) = clicked {
             self.choose(i);
         }
@@ -1925,7 +2071,7 @@ impl App {
         self.pager(ui);
     }
 
-    /// The countdown and messages, right below the print row; no space is kept when idle.
+    /// The countdown and messages, in a strip of fixed height at the bottom of the centre area.
     fn status_strip(&mut self, ui: &mut egui::Ui) {
         let mut cancel = false;
         ui.scope(|ui| {
@@ -1998,7 +2144,7 @@ impl App {
             ui.horizontal(|ui| {
                 let title = if fields.is_empty() { "Text auf dem Etikett (Shift+Enter: neue Zeile)" } else { "Vorlagentext" };
                 ui.label(title).on_hover_text("{datum} wird beim Drucken zum heutigen Datum.\nÄnderungen hier gelten als Entwurf: die Eingabe oben überschreibt sie nicht mehr.");
-                ui.small("{datum} = heutiges Datum");
+                ui.label(egui::RichText::new("{datum} = heutiges Datum").weak());
             });
             let id = egui::Id::new(LABEL_TEXT);
             let r = ui.add(egui::TextEdit::multiline(text).id(id).desired_rows(2).desired_width(f32::INFINITY).return_key(newline));
@@ -2052,12 +2198,12 @@ impl eframe::App for App {
         egui::Panel::right("properties").default_size(250.0).show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| self.properties_panel(ui));
         });
+        egui::Panel::bottom("status").exact_size(STATUS_HEIGHT).resizable(false).show(ui, |ui| self.status_strip(ui));
         egui::CentralPanel::default().show(ui, |ui| {
             self.compose(ui);
             ui.separator();
             self.canvas(ui);
             self.print_row(ui);
-            self.status_strip(ui);
             self.change_row(ui);
             self.editor(ui);
         });
@@ -2489,6 +2635,31 @@ mod tests {
 
     fn looks(renderer: &mut Renderer, label: &Label) -> Bitmap {
         renderer.render(label).unwrap()
+    }
+
+    #[test]
+    fn shifted_layouts_are_alike_by_structure() {
+        let canvas = (240.0, 70.0);
+        let symbol = |x: f32, size: f32| Object { x, y: 4.0, w: size, h: size, rotation: 0.0, kind: Kind::Symbol { font: symbols::FONT.into(), code: 7 } };
+        let make = |symbol_x: f32, size: f32, text: &str, bold: bool| {
+            let mut label = text_label(text, bold);
+            label.objects[0].x = 40.0;
+            label.objects[0].w = 150.0;
+            label.objects.push(symbol(symbol_x, size));
+            label
+        };
+        let base = make(4.0, 30.0, "Zucker", false);
+        let mut shifted = make(10.0, 36.0, " Zucker ", true);
+        shifted.objects[0].x = 50.0;
+        assert!(structure_alike(&base, &shifted, canvas), "small shifts, sizes and bold do not matter");
+        let mut framed = shifted.clone();
+        framed.objects.push(Object { x: 1.0, y: 1.0, w: 230.0, h: 60.0, rotation: 0.0, kind: Kind::Rect { stroke: 1.5, radius: 4.0 } });
+        assert!(!structure_alike(&base, &framed, canvas), "an added frame is different");
+        assert!(!structure_alike(&base, &make(4.0, 30.0, "Salz", false), canvas), "other text is different");
+        assert!(!structure_alike(&base, &make(120.0, 30.0, "Zucker", false), canvas), "a symbol far away is different");
+        let mut other = base.clone();
+        other.orientation = Orientation::Portrait;
+        assert!(!structure_alike(&base, &other, canvas), "orientation counts");
     }
 
     #[test]
