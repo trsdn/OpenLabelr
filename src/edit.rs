@@ -22,14 +22,54 @@ pub fn fmt_mm(mm: f64) -> String {
     format!("{mm:.1}").replace('.', ",")
 }
 
-/// Size of the printable area, e.g. "29 × 90 mm · bedruckbar 25,9 × 83,9 mm".
-/// `long` is the printable length along the tape (the current one on endless tape).
-pub fn size_line(media: &Media, long: f32) -> String {
-    let cross = fmt_mm(to_mm(media.cross()) as f64);
-    let long = fmt_mm(to_mm(long) as f64);
-    match media.page_length {
-        Some(_) => format!("{} · bedruckbar {cross} × {long} mm", media.title),
-        None => format!("{} · bedruckbar {cross} mm breit, aktuell {long} mm lang", media.title),
+/// A dimension for drawings: "15" or "58,9".
+pub fn fmt_dim(mm: f32) -> String {
+    if (mm - mm.round()).abs() < 0.05 { format!("{}", mm.round() as i32) } else { fmt_mm(mm as f64) }
+}
+
+/// Plain words for the size of a label: "62 × 15 mm · verbraucht 21 mm von der Rolle" on endless tape.
+/// `canvas` is the printable area as read, `long` its length along the tape.
+pub fn size_line(media: &Media, canvas: (f32, f32), long: f32) -> String {
+    let (w, h) = (fmt_mm(to_mm(canvas.0) as f64), fmt_mm(to_mm(canvas.1) as f64));
+    if media.endless() { format!("{w} × {h} mm bedruckt · verbraucht {} mm von der Rolle", fmt_mm(crate::print::tape_mm(long) as f64)) } else { format!("{} · bedruckbar {w} × {h} mm", media.title) }
+}
+
+/// The paper of the cut label as one reads it: the full tape width and, on endless tape,
+/// the piece used (print plus blank ends); die-cut labels are their own size.
+pub fn paper_mm(media: &Media, orientation: Orientation, long: f32) -> (f32, f32) {
+    // Die-cut labels are named by their nominal size.
+    let (across, along) = match media.page_length {
+        Some(l) => (to_mm(media.page_width).round(), to_mm(l).round()),
+        None => (to_mm(media.page_width).round(), crate::print::tape_mm(long)),
+    };
+    match orientation {
+        Orientation::Landscape => (along, across),
+        Orientation::Portrait => (across, along),
+    }
+}
+
+/// Scale all objects from a canvas to another one. A single object keeps filling the label;
+/// several keep their relative place and size, and pictures, codes and symbols their proportions.
+pub fn resize_objects(objects: &mut [Object], from: (f32, f32), to: (f32, f32)) {
+    if let [only] = objects {
+        set_visual(only, Rect::from_min_size(pos2(0.0, 0.0), vec2(to.0, to.1)));
+        return;
+    }
+    if from.0 <= 0.0 || from.1 <= 0.0 {
+        return;
+    }
+    let (sx, sy) = (to.0 / from.0, to.1 / from.1);
+    for o in objects {
+        let r = visual(o);
+        let scaled = Rect::from_min_size(pos2(r.min.x * sx, r.min.y * sy), vec2(r.width() * sx, r.height() * sy));
+        let fixed_shape = matches!(o.kind, Kind::Symbol { .. } | Kind::Code { .. } | Kind::Image { .. });
+        let rect = if fixed_shape {
+            let side = vec2(r.width() * sx.min(sy), r.height() * sx.min(sy));
+            Rect::from_center_size(scaled.center(), side)
+        } else {
+            scaled
+        };
+        set_visual(o, rect);
     }
 }
 
@@ -373,8 +413,29 @@ mod tests {
         assert!((to_mm(72.0) - 25.4).abs() < 1e-4 && (to_pt(25.4) - 72.0).abs() < 1e-3);
         assert_eq!(fmt_mm(25.94), "25,9");
         let m = media("29x90").unwrap();
-        assert_eq!(size_line(m, m.long().unwrap()), "29 × 90 mm · bedruckbar 25,9 × 83,9 mm");
-        assert_eq!(size_line(media("29").unwrap(), 100.0), "29 mm Endlos · bedruckbar 25,9 mm breit, aktuell 35,3 mm lang");
+        let long = m.long().unwrap();
+        assert_eq!(size_line(m, (long, m.cross()), long), "29 × 90 mm · bedruckbar 83,9 × 25,9 mm");
+        let strip = media("62").unwrap();
+        let h = to_pt(15.0);
+        assert_eq!(size_line(strip, (strip.cross(), h), h), "58,9 × 15,0 mm bedruckt · verbraucht 20,9 mm von der Rolle");
+        assert_eq!(fmt_dim(15.0), "15");
+        assert_eq!(fmt_dim(58.93), "58,9");
+    }
+
+    #[test]
+    fn resizing_a_draft_keeps_one_object_full_and_scales_several() {
+        let mut one = [obj(3.0, 3.0, 50.0, 20.0)];
+        resize_objects(&mut one, (100.0, 40.0), (160.0, 42.0));
+        assert_eq!((one[0].x, one[0].y, one[0].w, one[0].h), (0.0, 0.0, 160.0, 42.0));
+        let symbol = Object { x: 10.0, y: 10.0, w: 20.0, h: 20.0, rotation: 0.0, kind: Kind::Symbol { font: "f".into(), code: 1 } };
+        let mut many = [obj(0.0, 0.0, 100.0, 40.0), symbol];
+        resize_objects(&mut many, (100.0, 40.0), (200.0, 20.0));
+        assert_eq!((many[0].w, many[0].h), (200.0, 20.0));
+        // The symbol keeps its square and its centre moves with the label.
+        assert_eq!((many[1].w, many[1].h), (10.0, 10.0));
+        assert!((many[1].x + 5.0 - 40.0).abs() < 0.01 && (many[1].y + 5.0 - 10.0).abs() < 0.01);
+        assert!((crate::print::tape_mm(to_pt(15.0)) - 20.9).abs() < 0.1);
+        assert_eq!(paper_mm(media("62").unwrap(), Orientation::Portrait, to_pt(15.0)).0.round(), 62.0);
     }
 
     #[test]

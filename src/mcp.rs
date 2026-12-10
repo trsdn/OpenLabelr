@@ -1,7 +1,7 @@
 //! Model Context Protocol over stdio (newline-delimited JSON-RPC 2.0).
 
 use crate::library::{is_plain_name, Library};
-use crate::model::{Kind, Label, MEDIA};
+use crate::model::{Kind, Label, Orientation, MEDIA};
 use crate::ops::{self, Source};
 use crate::render::Renderer;
 use anyhow::Context;
@@ -41,7 +41,7 @@ fn allowed_file(file: &str, folders: &[PathBuf]) -> anyhow::Result<String> {
 
 fn tools() -> Value {
     let media: Vec<_> = MEDIA.iter().map(|m| m.id).collect();
-    let label_format = "Vollständiges Etikett wie von get_template: {media, orientation, numbering:{start,step,digits} (für {nr}), objects:[…]}, Maße in Punkt. Platzhalter in text und data: {datum}, {datum+30}, {datum-7}, {zeit}, {jahr}, {monat}, {kw}, {nr} (laufende Nummer, je Kopie eine andere), sonst Eingabefelder. Objekte: \
+    let label_format = "Vollständiges Etikett wie von get_template: {media, orientation: landscape|portrait (auf Endlosrolle ist portrait ein Streifen quer über die Rolle), length (nur Endlosrolle: Höhe des Streifens bzw. Länge des Bandes in Punkt; fehlt = nach Inhalt), numbering:{start,step,digits} (für {nr}), objects:[…]}, Maße in Punkt, Koordinaten wie das Etikett gelesen wird. Platzhalter in text und data: {datum}, {datum+30}, {datum-7}, {zeit}, {jahr}, {monat}, {kw}, {nr} (laufende Nummer, je Kopie eine andere), sonst Eingabefelder. Objekte: \
         {type:text, x,y,w,h, text, font, bold, italic, size, auto_fit, align:left|center|right, invert (weiß auf schwarz im Kasten), underline, valign:top|middle|bottom, line_spacing 0.7–2, spacing -1–10 pt}; \
         {type:rect, x,y,w,h, stroke 0.5–8, radius, style:solid|dashed|dotted|double, fill (schwarze Fläche), shape:rect|ellipse}; \
         {type:line, x,y,w,h, stroke 0.5–8, style} (gerade Linie mittig im Kasten, waagerecht wenn w >= h); \
@@ -53,6 +53,8 @@ fn tools() -> Value {
         "file": {"type": "string", "description": "Bild oder PDF aus <Bibliothek>/inbox oder einem freigegebenen Ordner"},
         "label": {"type": "object", "description": label_format},
         "media": {"type": "string", "enum": media},
+        "orientation": {"type": "string", "enum": ["portrait", "landscape"], "description": "Nur mit text. Endlosrolle: portrait (Standard) = Streifen, Text quer über die Rolle, landscape = Band, Text längs der Rolle. Gestanzt: landscape (Standard) quer, portrait hochkant."},
+        "height_mm": {"type": "number", "description": "Nur mit text auf Endlosrolle: Höhe des Streifens bzw. Länge des Bandes in mm (mindestens 12,7); ohne Angabe passend zum Text, ein Streifen mit einer Zeile ist 15 mm hoch."},
         "values": {"type": "object", "description": "Platzhalter, z. B. {\"inhalt\":\"Mus\"}", "additionalProperties": {"type": "string"}},
         "start": {"type": "integer", "description": "Erste Nummer für {nr} (jede Kopie zählt um den Schritt der Vorlage weiter)"}
     });
@@ -87,7 +89,17 @@ fn source(args: &Value, folders: &[PathBuf]) -> anyhow::Result<Source> {
         Value::Null => None,
         v => Some(v.as_i64().context("start muss eine ganze Zahl sein")?),
     };
-    Ok(Source { template: text("template"), text: text("text"), file, label, media: text("media"), values, start })
+    let orientation = match args["orientation"].as_str() {
+        None => None,
+        Some("portrait") => Some(Orientation::Portrait),
+        Some("landscape") => Some(Orientation::Landscape),
+        Some(other) => anyhow::bail!("orientation „{other}“ unbekannt (portrait oder landscape)"),
+    };
+    let height_mm = match &args["height_mm"] {
+        Value::Null => None,
+        v => Some(v.as_f64().context("height_mm muss eine Zahl sein")? as f32),
+    };
+    Ok(Source { template: text("template"), text: text("text"), file, label, media: text("media"), values, start, orientation, height_mm })
 }
 
 fn call(library: &Library, folders: &[PathBuf], renderer: &mut Renderer, name: &str, args: &Value) -> anyhow::Result<Value> {

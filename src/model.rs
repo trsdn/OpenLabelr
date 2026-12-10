@@ -38,6 +38,48 @@ pub const MEDIA: &[Media] = &[
     Media { id: "62", title: "62 mm Endlos", page_width: 175.68, page_length: None, margin_side: 4.32, margin_end: 8.4 },
 ];
 
+/// Shortest piece of endless tape the QL-700 cuts (12.7 mm).
+pub const MIN_TAPE_PT: f32 = 36.0;
+
+impl Media {
+    pub fn endless(&self) -> bool {
+        self.page_length.is_none()
+    }
+
+    /// The orientation a label gets without a choice: a strip across endless tape, the long side along die-cut labels.
+    pub fn default_orientation(&self) -> Orientation {
+        if self.endless() { Orientation::Portrait } else { Orientation::Landscape }
+    }
+
+    /// Canvas (width, height as read) for a length along the tape; die-cut labels ignore `long`.
+    pub fn canvas(&self, orientation: Orientation, long: f32) -> (f32, f32) {
+        let long = self.long().unwrap_or(long.clamp(MIN_TAPE_PT, 2800.0));
+        match orientation {
+            Orientation::Landscape => (long, self.cross()),
+            Orientation::Portrait => (self.cross(), long),
+        }
+    }
+}
+
+/// How a label sits on the roll: its orientation and, on endless tape, the fixed length
+/// along the tape (`None` lets the program pick one that suits the text).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Format {
+    pub orientation: Orientation,
+    pub length: Option<f32>,
+}
+
+impl Format {
+    /// Strip on endless tape (text across the roll), long side along the tape on die-cut labels; automatic length.
+    pub fn standard(m: &Media) -> Format {
+        Format { orientation: m.default_orientation(), length: None }
+    }
+
+    pub fn of(label: &Label) -> Format {
+        Format { orientation: label.orientation, length: label.length }
+    }
+}
+
 pub fn media(id: &str) -> anyhow::Result<&'static Media> {
     MEDIA.iter().find(|m| m.id == id).ok_or_else(|| {
         let known: Vec<_> = MEDIA.iter().map(|m| m.id).collect();
@@ -269,6 +311,12 @@ impl Default for Numbering {
     }
 }
 
+/// Height of an automatic strip across the roll: 15 mm for one line, 24 mm for two, 8 mm more for each further line (in points).
+pub fn strip_height(lines: usize) -> f32 {
+    let mm = if lines <= 1 { 15.0 } else { 24.0 + 8.0 * (lines - 2) as f32 };
+    (mm * 72.0 / 25.4_f32).min(400.0)
+}
+
 fn one() -> i64 {
     1
 }
@@ -292,18 +340,25 @@ pub struct Label {
 impl Label {
     /// A label with one auto-sized text filling the printable area.
     pub fn text(media_id: &str, text: &str) -> anyhow::Result<Label> {
+        Label::text_in(media_id, Format::standard(media(media_id)?), text)
+    }
+
+    /// Like `text`, in a given format; automatic length on endless tape is a strip of 15 mm (one line).
+    pub fn text_in(media_id: &str, format: Format, text: &str) -> anyhow::Result<Label> {
         let m = media(media_id)?;
-        let w = m.long().unwrap_or(200.0);
+        let lines = text.lines().count().max(1);
+        let long = format.length.unwrap_or(if format.orientation == Orientation::Portrait { strip_height(lines) } else { 200.0 });
+        let (w, h) = m.canvas(format.orientation, long);
         Ok(Label {
             media: m.id.into(),
-            orientation: Orientation::Landscape,
-            length: None,
+            orientation: format.orientation,
+            length: m.endless().then_some(if format.orientation == Orientation::Portrait { h } else { w }).filter(|_| format.length.is_some() || format.orientation == Orientation::Portrait),
             numbering: Numbering::default(),
             objects: vec![Object {
                 x: 0.0,
                 y: 0.0,
                 w,
-                h: m.cross(),
+                h,
                 rotation: 0.0,
                 kind: Kind::Text {
                     text: text.into(),

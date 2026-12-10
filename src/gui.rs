@@ -5,7 +5,7 @@ use crate::menu::Command;
 use crate::edit::{self, Corner, EditKey, Guide, History, KeyAction, Targets};
 use crate::{code, history};
 use crate::library::Library;
-use crate::model::{media, today, Align, ImageMode, Kind, Label, LineStyle, Object, Orientation, Shape, Symbology, VAlign, MEDIA, PX_PER_PT};
+use crate::model::{media, today, Align, Format, ImageMode, Kind, Label, LineStyle, Media, Object, Orientation, Shape, Symbology, VAlign, MEDIA, MIN_TAPE_PT, PX_PER_PT};
 use crate::ops;
 use crate::print::Cut;
 use crate::render::{Bitmap, Renderer};
@@ -46,6 +46,9 @@ const TILE: egui::Vec2 = egui::vec2(200.0, 76.0);
 const BLUE: egui::Color32 = egui::Color32::from_rgb(0, 122, 255);
 const RED: egui::Color32 = egui::Color32::from_rgb(220, 60, 50);
 const GREEN: egui::Color32 = egui::Color32::from_rgb(40, 170, 80);
+const ORANGE: egui::Color32 = egui::Color32::from_rgb(235, 130, 20);
+/// A single label on endless tape longer than this (mm) gets a warning before printing.
+const LONG_LABEL_MM: f32 = 100.0;
 
 pub fn run(start: Option<String>) -> anyhow::Result<()> {
     let options = eframe::NativeOptions {
@@ -444,7 +447,7 @@ fn rename_item(ui: &mut egui::Ui, name: &str, start: &mut Option<String>) {
 }
 
 /// A length held in points, shown and edited in millimetres with one decimal.
-fn mm_field(ui: &mut egui::Ui, pt: &mut f32, range: std::ops::RangeInclusive<f32>) {
+fn mm_field(ui: &mut egui::Ui, pt: &mut f32, range: std::ops::RangeInclusive<f32>) -> bool {
     let mut mm = edit::to_mm(*pt);
     let field = egui::DragValue::new(&mut mm)
         .speed(0.1)
@@ -454,9 +457,121 @@ fn mm_field(ui: &mut egui::Ui, pt: &mut f32, range: std::ops::RangeInclusive<f32
         .custom_parser(|text| text.trim().replace(',', ".").parse().ok())
         .suffix(" mm");
     // Written back only after a real edit, so showing a value never changes it.
-    if ui.add(field).changed() {
+    let changed = ui.add(field).changed();
+    if changed {
         *pt = edit::to_pt(mm);
     }
+    changed
+}
+
+/// A roll length in whole millimetres.
+fn to_mm_round(pt: f32) -> i32 {
+    edit::to_mm(pt).round() as i32
+}
+
+/// What a format button draws.
+#[derive(Clone, Copy)]
+enum Pic {
+    /// Cut across the roll, text across.
+    Strip,
+    /// Cut along the roll, text along.
+    Band,
+    /// A die-cut label of this width to height.
+    Wide(f32),
+}
+
+/// A big toggle button with a small drawing of the cut label and its text lines.
+fn format_button(ui: &mut egui::Ui, width: f32, selected: bool, pic: Pic, title: &str, caption: &str) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, if caption.is_empty() { 96.0 } else { 140.0 }), egui::Sense::click());
+    let visuals = ui.visuals();
+    let (fill, stroke) = if selected {
+        (BLUE.gamma_multiply(0.18), egui::Stroke::new(2.0, BLUE))
+    } else {
+        (if response.hovered() { visuals.widgets.hovered.bg_fill } else { visuals.widgets.inactive.weak_bg_fill }, egui::Stroke::new(1.0, visuals.widgets.noninteractive.bg_stroke.color))
+    };
+    let ink = if selected { BLUE } else { visuals.text_color().gamma_multiply(0.75) };
+    let paper = egui::Color32::WHITE;
+    let painter = ui.painter();
+    painter.rect(rect, 8.0, fill, stroke, egui::StrokeKind::Inside);
+    let area = egui::Rect::from_min_size(rect.min + egui::vec2(8.0, 8.0), egui::vec2(rect.width() - 16.0, 56.0));
+    let lines = |r: egui::Rect, vertical: bool| {
+        // Two lines of text, running along the cut label's reading direction.
+        for k in 0..2 {
+            let t = 0.35 + 0.3 * k as f32;
+            let (a, b) = if vertical {
+                let x = r.left() + r.width() * t;
+                (egui::pos2(x, r.top() + 5.0), egui::pos2(x, r.bottom() - 5.0 - 6.0 * k as f32))
+            } else {
+                let y = r.top() + r.height() * t;
+                (egui::pos2(r.left() + 5.0, y), egui::pos2(r.right() - 5.0 - 10.0 * k as f32, y))
+            };
+            painter.line_segment([a, b], egui::Stroke::new(2.0, ink));
+        }
+    };
+    match pic {
+        Pic::Strip | Pic::Band => {
+            // The roll runs top to bottom; the cut piece is outlined white with dashed cut marks.
+            let tape = egui::Rect::from_center_size(area.center(), egui::vec2(area.height() * 0.95, area.height()));
+            painter.rect_filled(tape, 2.0, ink.gamma_multiply(0.25));
+            let piece = match pic {
+                Pic::Strip => egui::Rect::from_center_size(tape.center(), egui::vec2(tape.width(), tape.height() * 0.36)),
+                _ => tape.shrink2(egui::vec2(0.0, 3.0)),
+            };
+            painter.rect(piece, 1.0, paper, egui::Stroke::new(1.5, ink), egui::StrokeKind::Inside);
+            for y in [piece.top(), piece.bottom()] {
+                painter.line_segment([egui::pos2(tape.left() - 5.0, y), egui::pos2(tape.left(), y)], egui::Stroke::new(1.5, ink));
+                painter.line_segment([egui::pos2(tape.right(), y), egui::pos2(tape.right() + 5.0, y)], egui::Stroke::new(1.5, ink));
+            }
+            lines(piece, matches!(pic, Pic::Band));
+        }
+        Pic::Wide(aspect) => {
+            let size = if aspect >= 1.0 { egui::vec2(area.height() * aspect.min(2.2), area.height()) } else { egui::vec2(area.height() * aspect, area.height()) };
+            let piece = egui::Rect::from_center_size(area.center(), size);
+            painter.rect(piece, 2.0, paper, egui::Stroke::new(1.5, ink), egui::StrokeKind::Inside);
+            lines(piece, false);
+        }
+    }
+    let text_color = visuals.text_color();
+    let top = rect.top() + 70.0;
+    let galley = painter.layout(title.to_string(), egui::FontId::proportional(15.0), text_color, rect.width() - 12.0);
+    let h = galley.size().y;
+    painter.galley(egui::pos2(rect.center().x - galley.size().x / 2.0, top), galley, text_color);
+    if !caption.is_empty() {
+        let galley = painter.layout(caption.to_string(), egui::FontId::proportional(13.0), text_color.gamma_multiply(0.8), rect.width() - 14.0);
+        painter.galley(egui::pos2(rect.left() + 7.0, top + h + 3.0), galley, text_color);
+    }
+    response
+}
+
+/// Technical-drawing dimension lines with end ticks above and left of the label, in millimetres.
+fn dimension_lines(ui: &egui::Ui, rect: egui::Rect, canvas: (f32, f32)) {
+    let color = ui.visuals().text_color().gamma_multiply(0.7);
+    let stroke = egui::Stroke::new(1.0, color);
+    let font = egui::FontId::proportional(14.0);
+    let painter = ui.painter();
+    let tick = 5.0;
+    let top = rect.top() - 22.0;
+    // Extension lines from the label edge, then the line with its ticks and the value on it.
+    for x in [rect.left(), rect.right()] {
+        painter.line_segment([egui::pos2(x, rect.top() - 8.0), egui::pos2(x, top - tick)], stroke);
+        painter.line_segment([egui::pos2(x - tick, top + tick), egui::pos2(x + tick, top - tick)], stroke);
+    }
+    painter.line_segment([egui::pos2(rect.left(), top), egui::pos2(rect.right(), top)], stroke);
+    let text = format!("{} mm", edit::fmt_dim(edit::to_mm(canvas.0)));
+    let galley = painter.layout_no_wrap(text, font.clone(), color);
+    let at = egui::pos2(rect.center().x - galley.size().x / 2.0, top - galley.size().y / 2.0);
+    painter.rect_filled(egui::Rect::from_min_size(at, galley.size()).expand2(egui::vec2(4.0, 0.0)), 0.0, ui.visuals().panel_fill);
+    painter.galley(at, galley, color);
+    let left = rect.left() - 24.0;
+    for y in [rect.top(), rect.bottom()] {
+        painter.line_segment([egui::pos2(rect.left() - 10.0, y), egui::pos2(left - tick, y)], stroke);
+        painter.line_segment([egui::pos2(left - tick, y + tick), egui::pos2(left + tick, y - tick)], stroke);
+    }
+    painter.line_segment([egui::pos2(left, rect.top()), egui::pos2(left, rect.bottom())], stroke);
+    let text = format!("{} mm", edit::fmt_dim(edit::to_mm(canvas.1)));
+    let galley = painter.layout_no_wrap(text, font, color);
+    let at = egui::pos2(left - 8.0 - galley.size().x, rect.center().y - galley.size().y / 2.0);
+    painter.galley(at, galley, color);
 }
 
 struct App {
@@ -496,6 +611,8 @@ struct App {
     /// Commands chosen in the native menu bar.
     menu: Option<mpsc::Receiver<Command>>,
     label: Label,
+    /// The format chosen for the roll: orientation, and the length on endless tape (`None` = automatic).
+    format: Format,
     values: BTreeMap<String, String>,
     selected: Option<usize>,
     copies: u32,
@@ -537,7 +654,86 @@ fn new_label(media_id: &str) -> Label {
 
 impl App {
     fn new() -> Self {
-        Self::with(Library::open_default(), crate::print::print)
+        let mut app = Self::with(Library::open_default(), crate::print::print);
+        // Start on the roll used last, in the format chosen for it.
+        if let Some(m) = app.settings.media.as_deref().and_then(|id| media(id).ok()) {
+            app.format = app.settings.format(m.id);
+            app.label = app.fresh_in(m.id);
+            app.adopted = app.label.clone();
+            app.quiet();
+        }
+        app
+    }
+
+    /// An empty label in the chosen format.
+    fn fresh(&self) -> Label {
+        self.fresh_in(&self.label.media)
+    }
+
+    fn fresh_in(&self, media_id: &str) -> Label {
+        let format = self.format_for(media_id, self.format);
+        Label::text_in(media_id, format, "Text").unwrap_or_else(|_| unreachable!("built-in media id"))
+    }
+
+    /// The format with what a roll cannot have taken away: die-cut labels have no length.
+    fn format_for(&self, media_id: &str, format: Format) -> Format {
+        match media(media_id) {
+            Ok(m) if !m.endless() => Format { length: None, ..format },
+            _ => format,
+        }
+    }
+
+    fn media(&self) -> &'static Media {
+        media(&self.label.media).unwrap_or(&MEDIA[0])
+    }
+
+    /// Remember the roll and its format for the next label and the next start.
+    fn remember_format(&mut self) {
+        self.settings.media = Some(self.label.media.clone());
+        self.settings.set_format(&self.label.media.clone(), self.format);
+        // Tests must not write the real settings file.
+        if !cfg!(test) {
+            let _ = self.settings.save();
+        }
+    }
+
+    /// Take another roll and/or format. The draft is not thrown away: one object keeps filling
+    /// the label, several are scaled with it; suggestions for typed text start over.
+    fn change_format(&mut self, media_id: &str, format: Format) {
+        let pinned = self.pinned();
+        let old = self.renderer.canvas_pt(&self.label).unwrap_or((200.0, 70.0));
+        let format = self.format_for(media_id, format);
+        let Ok(m) = media(media_id) else { return };
+        self.format = format;
+        self.label.media = m.id.into();
+        // What the layouts would see: the typed text, else what is on the label.
+        let (longest, lines) = self.text_stats();
+        let canvas = suggest::canvas(m, format, longest, lines, 0.0);
+        self.label.orientation = format.orientation;
+        self.label.length = m.endless().then_some(if format.orientation == Orientation::Portrait { canvas.1 } else { canvas.0 });
+        edit::resize_objects(&mut self.label.objects, old, canvas);
+        // Roll and format are not edits of the draft.
+        if !pinned {
+            self.adopted = self.label.clone();
+        }
+        if self.pages.len() > 1 {
+            self.align_pages();
+        }
+        if !self.input.is_empty() {
+            self.propose(pinned);
+        }
+        self.remember_format();
+    }
+
+    /// Longest line and number of lines of the typed text, or of the texts on the label.
+    fn text_stats(&self) -> (usize, usize) {
+        if !self.typed().trim().is_empty() {
+            let (title, detail) = suggest::split(self.typed());
+            return (title.chars().count().max(detail.chars().count()), title.lines().count().max(1) + detail.lines().count());
+        }
+        let texts: Vec<&str> = self.label.objects.iter().filter_map(|o| if let Kind::Text { text, .. } = &o.kind { Some(text.as_str()) } else { None }).collect();
+        let longest = texts.iter().flat_map(|t| t.lines()).map(|l| l.chars().count()).max().unwrap_or(0);
+        (longest, texts.iter().map(|t| t.lines().count().max(1)).sum::<usize>().max(1))
     }
 
     fn with(library: Library, printer: Printer) -> Self {
@@ -557,6 +753,7 @@ impl App {
             focus_rename: false,
             menu: None,
             label: new_label("29x90"),
+            format: Format::standard(&MEDIA[0]),
             values: BTreeMap::new(),
             selected: None,
             copies: 1,
@@ -753,9 +950,19 @@ impl App {
 
     /// Take a label into preview and editor without moving the keyboard focus.
     fn adopt(&mut self, label: Label) {
+        self.follow_format_of(&label);
         let focus = self.focus_text;
         self.show(label, String::new());
         self.focus_text = focus;
+    }
+
+    /// A template or history entry keeps its own format; the controls show it. Layouts never differ from the choice.
+    fn follow_format_of(&mut self, label: &Label) {
+        let other_roll = label.media != self.label.media;
+        let fixed_differs = self.format.length.is_some() && label.length != self.format.length;
+        if other_roll || label.orientation != self.format.orientation || fixed_differs {
+            self.format = Format::of(label);
+        }
     }
 
     fn choose(&mut self, index: usize) {
@@ -799,7 +1006,7 @@ impl App {
         if let Some(n) = count {
             self.copies = n;
         }
-        let found = suggest::suggest(text, &self.label.media, &self.stored);
+        let found = suggest::suggest(text, &self.label.media, self.format, &self.stored);
         self.tiles = found
             .into_iter()
             .map(|s| Tile::new(s.source.clone(), if s.source.starts_with("Vorlage ") { TEMPLATE } else { LAYOUT }, s.label))
@@ -891,10 +1098,10 @@ impl App {
 
     fn ask_ai(&mut self, ctx: &egui::Context) {
         let (tx, rx) = mpsc::channel();
-        let (settings, text, media_id, ctx) = (self.settings.clone(), self.typed().to_string(), self.label.media.clone(), ctx.clone());
+        let (settings, text, media_id, format, ctx) = (self.settings.clone(), self.typed().to_string(), self.label.media.clone(), self.format, ctx.clone());
         self.ai_asked = text.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(crate::ai::variants(&settings, &text, &media_id));
+            let _ = tx.send(crate::ai::variants(&settings, &text, &media_id, format));
             ctx.request_repaint();
         });
         self.ai_job = Some((self.ai_asked.clone(), rx));
@@ -919,7 +1126,7 @@ impl App {
                     self.apple_job = None;
                     // A refusal or error just means no extra tiles.
                     if let (true, Ok(p)) = (current, result) {
-                        for s in suggest::from_parts(&p.title, &p.detail, crate::apple::symbol_code(&p.symbol), &self.label.media) {
+                        for s in suggest::from_parts(&p.title, &p.detail, crate::apple::symbol_code(&p.symbol), &self.label.media, self.format) {
                             self.offer(|_| format!("Apple: {}", s.source), APPLE, s.label.clone());
                         }
                         self.settle();
@@ -1027,7 +1234,7 @@ impl App {
 
     /// Put a library picture on the label: alone on an untouched label, else added.
     fn place_image(&mut self, file: String) {
-        let untouched = self.label == new_label(&self.label.media) && self.input.is_empty();
+        let untouched = self.label == self.fresh() && self.input.is_empty();
         if untouched {
             let result = ops::image_label(&self.library, &self.library.image_dir().join(&file), &self.label.media);
             if let Some(label) = self.report(result) {
@@ -1350,7 +1557,7 @@ impl App {
 
     /// A blank label and the cursor in the input line.
     fn new_blank(&mut self) {
-        self.show(new_label(&self.label.media), String::new());
+        self.show(self.fresh(), String::new());
         self.input.clear();
         self.tiles.clear();
         self.preferred.clear();
@@ -1360,6 +1567,7 @@ impl App {
 
     /// Put a stored or printed label in the editor, replacing whatever the input line made.
     fn load_label(&mut self, label: Label, name: String) {
+        self.format = Format::of(&label);
         self.show(label, name);
         self.input.clear();
         self.tiles.clear();
@@ -1914,6 +2122,7 @@ impl App {
             }
             ui.checkbox(&mut self.series, "Serie").on_hover_text("Jede Zeile des Textes wird ein eigenes Etikett – drei Zeilen ergeben drei Etiketten.");
         });
+        self.paper_line(ui);
         if self.label.uses_nr() {
             let n = &mut self.label.numbering;
             ui.horizontal(|ui| {
@@ -1947,58 +2156,143 @@ impl App {
         }
     }
 
-    fn properties_panel(&mut self, ui: &mut egui::Ui) {
-        self.printer_line(ui);
-        ui.separator();
-        let pinned = self.pinned();
-        let mut layout_changed = false;
-        ui.label("Medium");
-        let current = media(&self.label.media).map(|m| m.title).unwrap_or("?");
-        let mut media_changed = false;
-        egui::ComboBox::from_id_salt("media").selected_text(current).show_ui(ui, |ui| {
-            for m in MEDIA {
-                if ui.selectable_label(self.label.media == m.id, m.title).clicked() && self.label.media != m.id {
-                    let full = self.label.objects.len() == 1;
-                    self.label.media = m.id.into();
-                    self.label.length = None;
-                    media_changed = true;
-                    layout_changed = true;
-                    // A single object keeps filling the label.
-                    if full {
-                        let long = m.long().unwrap_or(200.0);
-                        let o = &mut self.label.objects[0];
-                        (o.x, o.y) = (0.0, 0.0);
-                        (o.w, o.h) = match self.label.orientation {
-                            Orientation::Landscape => (long, m.cross()),
-                            Orientation::Portrait => (m.cross(), long),
-                        };
-                    }
+    /// Roll, cut (strip or band, or the shape of a die-cut label), its free dimension and what it adds up to.
+    fn format_section(&mut self, ui: &mut egui::Ui) {
+        let m = self.media();
+        ui.label(egui::RichText::new("Format").heading());
+        ui.label("Rolle");
+        let mut new_media = None;
+        egui::ComboBox::from_id_salt("media").selected_text(m.title).show_ui(ui, |ui| {
+            for other in MEDIA {
+                if ui.selectable_label(m.id == other.id, other.title).clicked() && m.id != other.id {
+                    new_media = Some(other.id);
+                }
+            }
+        });
+        if let Some(id) = new_media {
+            let format = self.settings.format(id);
+            self.change_format(id, format);
+        }
+        let m = self.media();
+        let mm = |pt: f32| to_mm_round(pt);
+        ui.add_space(4.0);
+        ui.label(if m.endless() { "Zuschnitt" } else { "Ausrichtung" });
+        let (quer, hoch) = if m.endless() {
+            let across = mm(m.page_width);
+            (
+                ("Streifen".to_string(), format!("Text quer über die Rolle · {across} mm breit"), Pic::Strip),
+                ("Band".to_string(), format!("Text längs der Rolle · {across} mm hoch"), Pic::Band),
+            )
+        } else {
+            let (long, cross) = (mm(m.page_length.unwrap_or(0.0)), mm(m.page_width));
+            (
+                (format!("Quer · {long} × {cross} mm"), String::new(), Pic::Wide(long as f32 / cross as f32)),
+                (format!("Hoch · {cross} × {long} mm"), String::new(), Pic::Wide(cross as f32 / long as f32)),
+            )
+        };
+        // Streifen (text across the roll) is the portrait label, Band the landscape one; die-cut: Quer is landscape.
+        let (first, second) = if m.endless() { (Orientation::Portrait, Orientation::Landscape) } else { (Orientation::Landscape, Orientation::Portrait) };
+        let width = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
+        let mut picked = None;
+        ui.horizontal(|ui| {
+            for (orientation, (title, caption, pic)) in [(first, quer), (second, hoch)] {
+                if format_button(ui, width, self.format.orientation == orientation, pic, &title, &caption).clicked() {
+                    picked = Some(orientation);
+                }
+            }
+        });
+        if let Some(orientation) = picked.filter(|o| *o != self.format.orientation) {
+            self.change_format(&m.id.to_string(), Format { orientation, length: None });
+        }
+
+        if m.endless() {
+            self.length_row(ui, m);
+        }
+        ui.add_space(6.0);
+        let long = self.renderer.canvas_pt(&self.label).map(|c| edit::long_side(self.label.orientation, c)).unwrap_or(0.0);
+        let (pw, ph) = edit::paper_mm(m, self.label.orientation, long);
+        ui.label(egui::RichText::new(format!("Etikett: {} × {} mm", edit::fmt_dim(pw), edit::fmt_dim(ph))).size(16.0).strong());
+        if m.endless() {
+            ui.label(egui::RichText::new(format!("Verbrauch: {} mm Rolle", edit::fmt_dim(crate::print::tape_mm(long)))).size(15.0));
+            if self.format.length.is_some_and(|l| l < MIN_TAPE_PT) {
+                ui.label("Kürzer als 12,7 mm schneidet der QL-700 nicht; es wird auf 12,7 mm verlängert.");
+            }
+        }
+        if let Ok(c) = self.renderer.canvas_pt(&self.label) {
+            ui.label(format!("Bedruckt: {} × {} mm", edit::fmt_dim(edit::to_mm(c.0)), edit::fmt_dim(edit::to_mm(c.1))));
+        }
+    }
+
+    /// Endless tape: the free dimension (height of a strip, length of a band): presets, a field, automatic.
+    fn length_row(&mut self, ui: &mut egui::Ui, m: &'static Media) {
+        let strip = self.format.orientation == Orientation::Portrait;
+        ui.add_space(4.0);
+        ui.label(if strip { "Höhe" } else { "Länge" });
+        let presets: [f32; 4] = if strip { [12.0, 17.0, 25.0, 38.0] } else { [50.0, 75.0, 100.0, 150.0] };
+        let current = self.renderer.canvas_pt(&self.label).map(|c| edit::long_side(self.label.orientation, c)).unwrap_or(MIN_TAPE_PT);
+        let mut chosen = None;
+        ui.horizontal_wrapped(|ui| {
+            for mm in presets {
+                // 12 mm is under the minimum of 12.7 mm and becomes that.
+                let pt = edit::to_pt(mm).max(MIN_TAPE_PT);
+                let on = self.format.length.is_some_and(|l| (l - pt).abs() < 1.0);
+                if ui.selectable_label(on, format!("{mm:.0}")).clicked() {
+                    chosen = Some(pt);
                 }
             }
         });
         ui.horizontal(|ui| {
-            let before = self.label.orientation;
-            ui.radio_value(&mut self.label.orientation, Orientation::Landscape, "Quer");
-            ui.radio_value(&mut self.label.orientation, Orientation::Portrait, "Hoch");
-            if before != self.label.orientation {
-                layout_changed = true;
-                if self.label.objects.len() == 1 {
-                    let o = &mut self.label.objects[0];
-                    std::mem::swap(&mut o.w, &mut o.h);
-                }
+            let mut pt = self.format.length.unwrap_or(current);
+            let manual = self.format.length.is_some();
+            let top = if strip { 300.0 } else { 2800.0 };
+            if ui.add_enabled_ui(manual, |ui| mm_field(ui, &mut pt, MIN_TAPE_PT..=top)).inner {
+                chosen = Some(pt.clamp(MIN_TAPE_PT, top));
+            }
+            let mut auto = !manual;
+            if ui.checkbox(&mut auto, "Automatisch").on_hover_text(if strip { "Die Höhe richtet sich nach den Zeilen: 15 mm für eine, 24 mm für zwei." } else { "Die Länge richtet sich nach dem Text." }).changed() {
+                chosen = Some(if auto { 0.0 } else { current });
             }
         });
+        if let Some(pt) = chosen {
+            let length = (pt > 0.0).then_some(pt);
+            self.change_format(m.id, Format { orientation: self.format.orientation, length });
+        }
+    }
 
-        // Medium and orientation are not edits of the draft.
-        if layout_changed && !pinned {
-            self.adopted = self.label.clone();
+    /// Paper use of the print job on endless tape, with a warning for very long labels.
+    fn paper_line(&mut self, ui: &mut egui::Ui) {
+        if !self.media().endless() {
+            return;
         }
-        if layout_changed && self.pages.len() > 1 {
-            self.align_pages();
+        let mut each = Vec::new();
+        for job in self.jobs() {
+            if let Ok(c) = self.renderer.canvas_pt(&job) {
+                each.push(edit::long_side(job.orientation, c));
+            }
         }
-        if media_changed && !self.input.is_empty() {
-            self.propose(pinned);
-        }
+        let Some(&first) = each.first() else { return };
+        let one = crate::print::tape_mm(first);
+        let total: f32 = each.iter().map(|l| crate::print::tape_mm(*l)).sum::<f32>() * self.copies as f32;
+        let used = if each.len() == 1 && self.copies > 1 {
+            format!("{} × {} mm = {} mm", self.copies, edit::fmt_dim(one), edit::fmt_dim(total))
+        } else if each.len() == 1 {
+            format!("Verbraucht {} mm", edit::fmt_dim(one))
+        } else {
+            format!("Verbraucht {} mm für {} Etiketten", edit::fmt_dim(total), each.len() * self.copies as usize)
+        };
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(used).size(15.0));
+            let longest = each.iter().cloned().fold(0.0, f32::max);
+            if edit::to_mm(longest) > LONG_LABEL_MM {
+                ui.label(egui::RichText::new(format!("Langes Etikett: {} mm", edit::fmt_dim(edit::to_mm(longest)))).size(15.0).strong().color(ORANGE));
+            }
+        });
+    }
+
+    fn properties_panel(&mut self, ui: &mut egui::Ui) {
+        self.printer_line(ui);
+        ui.separator();
+        self.format_section(ui);
 
         ui.separator();
         egui::CollapsingHeader::new("Anpassen").show(ui, |ui| self.adjust(ui));
@@ -2017,7 +2311,7 @@ impl App {
                         let result = self.library.delete(&self.name);
                         if self.report(result).is_some() {
                             self.refresh();
-                            self.show(new_label(&self.label.media), String::new());
+                            self.show(self.fresh(), String::new());
                         }
                     } else {
                         self.delete_armed = true;
@@ -2352,12 +2646,15 @@ impl App {
         let Some(texture) = &self.preview else { return };
         let size = texture.size_vec2();
         let pager = if self.pages.len() > 1 { 56.0 } else { 0.0 };
-        let room = egui::vec2(ui.available_width() - 24.0, (ui.available_height() - 210.0 - pager).max(90.0));
+        // Room for the dimension lines: above the label and (as wide as the text) to its left.
+        let (dim_top, dim_left) = (34.0, 72.0);
+        let room = egui::vec2(ui.available_width() - 24.0 - 2.0 * dim_left, (ui.available_height() - 210.0 - pager - dim_top).max(90.0));
         let scale = (room.x / size.x).min(room.y / size.y).min(1.0);
-        let (area, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), size.y * scale + 24.0), egui::Sense::hover());
+        let (area, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), size.y * scale + 24.0 + dim_top), egui::Sense::hover());
         let id = egui::Id::new(CANVAS_ID);
         let response = ui.interact(area, id, egui::Sense::click_and_drag());
-        let rect = egui::Rect::from_center_size(area.center(), size * scale);
+        let rect = egui::Rect::from_center_size(area.center() + egui::vec2(0.0, dim_top / 2.0), size * scale);
+        let canvas_pt = self.renderer.canvas_pt(&self.label).ok();
         let focused = response.has_focus();
         let painter = ui.painter();
         painter.rect_filled(rect.expand(6.0), 8.0, egui::Color32::WHITE);
@@ -2429,11 +2726,11 @@ impl App {
             };
             painter.line_segment([a, b], line);
         }
-        if let Ok(canvas) = self.renderer.canvas_pt(&self.label) {
-            if let Ok(m) = media(&self.label.media) {
-                let long = edit::long_side(self.label.orientation, canvas);
-                ui.vertical_centered(|ui| ui.label(egui::RichText::new(edit::size_line(m, long)).small().weak()));
-            }
+        if let Some(canvas) = canvas_pt {
+            dimension_lines(ui, rect, canvas);
+            let long = edit::long_side(self.label.orientation, canvas);
+            let line = edit::size_line(self.media(), canvas, long);
+            ui.vertical_centered(|ui| ui.label(egui::RichText::new(line).size(14.0)));
         }
         self.pager(ui);
     }
@@ -2562,7 +2859,7 @@ impl eframe::App for App {
         self.shortcuts(ui);
 
         egui::Panel::left("templates").default_size(200.0).show(ui, |ui| self.side_panel(ui));
-        egui::Panel::right("properties").default_size(250.0).show(ui, |ui| {
+        egui::Panel::right("properties").default_size(300.0).show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| self.properties_panel(ui));
         });
         egui::Panel::bottom("status").exact_size(STATUS_HEIGHT).resizable(false).show(ui, |ui| self.status_strip(ui));
@@ -2645,6 +2942,32 @@ mod tests {
     /// Run the top input line for a frame.
     fn compose(ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>) {
         frame(ctx, Modifiers::NONE, events, |ui| app.compose(ui));
+    }
+
+    #[test]
+    fn format_changes_resize_a_draft_and_re_propose_typed_text() {
+        let mut app = app("format");
+        app.change_format("62", Format::standard(media("62").unwrap()));
+        assert_eq!((app.label.orientation, app.label.media.as_str()), (Orientation::Portrait, "62"));
+        assert!(edit::to_mm(app.label.length.unwrap()) <= 25.0, "a fresh label on endless tape is a strip");
+        app.input = "eSun PLA+ black".into();
+        app.input_changed();
+        let strip = app.label.length.unwrap();
+        // A fixed height is kept by every suggestion.
+        app.change_format("62", Format { orientation: Orientation::Portrait, length: Some(edit::to_pt(30.0)) });
+        assert!(app.tiles.iter().all(|t| t.source.starts_with("Vorlage") || t.label.length == Some(edit::to_pt(30.0))));
+        assert_ne!(app.label.length, Some(strip));
+        // A hand-made draft with several objects is scaled, not replaced.
+        two_objects(&mut app);
+        let before = app.label.objects.clone();
+        let old = app.renderer.canvas_pt(&app.label).unwrap();
+        app.change_format("62", Format { orientation: Orientation::Landscape, length: Some(edit::to_pt(100.0)) });
+        let new = app.renderer.canvas_pt(&app.label).unwrap();
+        assert_eq!(app.label.objects.len(), before.len());
+        assert!((app.label.objects[0].w - before[0].w * new.0 / old.0).abs() < 0.1);
+        assert_eq!(app.label.orientation, Orientation::Landscape);
+        // The roll's choice is remembered.
+        assert_eq!(app.settings.format("62").orientation, Orientation::Landscape);
     }
 
     #[test]

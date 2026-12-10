@@ -1,6 +1,6 @@
 use crate::history;
 use crate::library::Library;
-use crate::model::Label;
+use crate::model::{Format, Label, Orientation};
 use crate::ops::{self, Source};
 use crate::print::Cut;
 use crate::render::Renderer;
@@ -23,6 +23,30 @@ pub struct Cli {
     pub command: Option<Cmd>,
 }
 
+/// Format of an endless roll or die-cut label.
+#[derive(Args, Clone, Copy, Default)]
+pub struct Shape {
+    /// Endlosrolle: Text längs der Rolle (Band) statt quer über die Rolle (Streifen, Standard)
+    #[arg(long)]
+    band: bool,
+    /// Gestanzte Etiketten: hochkant statt quer
+    #[arg(long)]
+    hoch: bool,
+    /// Endlosrolle: Höhe des Streifens bzw. Länge des Bandes in mm (mindestens 12,7), sonst passend zum Text
+    #[arg(long, value_name = "MM")]
+    hoehe: Option<f32>,
+}
+
+impl Shape {
+    fn orientation(&self) -> Option<Orientation> {
+        match (self.band, self.hoch) {
+            (true, _) => Some(Orientation::Landscape),
+            (_, true) => Some(Orientation::Portrait),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Args)]
 pub struct From {
     /// Name der Vorlage
@@ -41,6 +65,8 @@ pub struct From {
     /// Erste Nummer für {nr} (Standard 1, sonst die der Vorlage)
     #[arg(long, value_name = "N", allow_negative_numbers = true)]
     start: Option<i64>,
+    #[command(flatten)]
+    shape: Shape,
 }
 
 #[derive(Subcommand)]
@@ -94,6 +120,8 @@ pub enum Cmd {
         /// Apple Intelligence auf diesem Mac statt des Endpunkts
         #[arg(long)]
         apple: bool,
+        #[command(flatten)]
+        shape: Shape,
     },
     /// .lbx-Dateien übernehmen
     Import { files: Vec<PathBuf> },
@@ -125,7 +153,7 @@ fn source(from: From) -> anyhow::Result<Source> {
         .iter()
         .map(|s| s.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())).with_context(|| format!("--set erwartet FELD=WERT, nicht „{s}“")))
         .collect::<anyhow::Result<_>>()?;
-    Ok(Source { template: from.template, text: from.text, file: from.file, label: None, media: from.media, values, start: from.start })
+    Ok(Source { template: from.template, text: from.text, file: from.file, label: None, media: from.media, values, start: from.start, orientation: from.shape.orientation(), height_mm: from.shape.hoehe })
 }
 
 /// Prints each label and notes it in the history. A failed history write only warns,
@@ -210,15 +238,21 @@ pub fn run(cli: Cli, command: Cmd) -> anyhow::Result<()> {
             let name = library.save(&name, &label)?;
             out(format!("gespeichert: {name}"), json!({ "template": name }));
         }
-        Cmd::Generate { description, media, save, apple } => {
+        Cmd::Generate { description, media, save, apple, shape } => {
+            let m = crate::model::media(&media)?;
+            let format = Format {
+                orientation: shape.orientation().unwrap_or(Format::standard(m).orientation),
+                length: shape.hoehe.map(|mm| crate::edit::to_pt(mm).max(crate::model::MIN_TAPE_PT)),
+            };
+            anyhow::ensure!(shape.hoehe.is_none() || m.endless(), "--hoehe gibt es nur bei Endlosrollen (29, 62)");
             let settings = Settings::load();
             // Without an endpoint the on-device model is the only AI there is.
             let label = if apple || settings.ai_base_url.is_empty() {
                 let p = crate::apple::parts(&description)?;
-                let first = crate::suggest::from_parts(&p.title, &p.detail, crate::apple::symbol_code(&p.symbol), &media).into_iter().next();
+                let first = crate::suggest::from_parts(&p.title, &p.detail, crate::apple::symbol_code(&p.symbol), &media, format).into_iter().next();
                 first.context("kein Vorschlag")?.label
             } else {
-                crate::ai::generate(&settings, &description, &media)?
+                crate::ai::generate(&settings, &description, &media, format)?
             };
             if let Some(name) = &save {
                 library.save(name, &label)?;

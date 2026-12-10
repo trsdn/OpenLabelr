@@ -67,6 +67,13 @@ fn roll(media_id: &str) -> anyhow::Result<Roll> {
 const MIN_TAPE_LINES: usize = 150;
 const TAPE_FEED_DOTS: u16 = 35;
 
+/// Tape used by one label of printable length `long` (points): the raster lines (at least 12.7 mm)
+/// plus the 3 mm feed at each end, in millimetres.
+pub fn tape_mm(long: f32) -> f32 {
+    let lines = ((long * crate::model::PX_PER_PT).round() as usize).max(MIN_TAPE_LINES);
+    (lines + 2 * TAPE_FEED_DOTS as usize) as f32 * 25.4 / crate::model::DPI
+}
+
 /// The whole print job: `copies` identical labels, cut after each.
 #[cfg(test)]
 pub fn job(label: &Label, bitmap: &Bitmap, copies: u32) -> anyhow::Result<Vec<u8>> {

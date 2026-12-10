@@ -1,7 +1,7 @@
 //! Create a label from a description through an OpenAI-compatible endpoint.
 //! This module only builds labels; it never prints.
 
-use crate::model::{media, Kind, Label, MEDIA};
+use crate::model::{media, Format, Kind, Label, Orientation, MEDIA};
 use crate::settings::{api_key, Settings};
 use anyhow::Context;
 use serde_json::{json, Value};
@@ -10,13 +10,13 @@ use std::time::Duration;
 const PROMPT: &str = r#"Du gestaltest Etiketten für einen Schwarzweiß-Thermodrucker (300 dpi). Antworte NUR mit JSON, ohne Erklärung.
 
 Format eines Etiketts:
-{"media":"$MEDIA","orientation":"landscape","objects":[
+{"media":"$MEDIA","orientation":"$ORI"$LENGTH,"objects":[
  {"type":"text","x":6,"y":4,"w":$TW,"h":$TH,"text":"Titel","font":"Helvetica","bold":true,"italic":false,"auto_fit":true,"align":"center"},
  {"type":"text","x":6,"y":$SY,"w":$TW,"h":$SH,"text":"Zusatz","bold":false,"auto_fit":true,"align":"center"}
 ]}
-Maße in Punkt (1/72 Zoll), Ursprung oben links. Bedruckbare Fläche quer: Breite $LONG, Höhe $CROSS.
+Maße in Punkt (1/72 Zoll), Ursprung oben links. Bedruckbare Fläche, so wie das Etikett gelesen wird: Breite $LONG, Höhe $CROSS.$ENDLESS
 Mit auto_fit füllt der Text seinen Kasten; ein größerer Kasten bedeutet größere Schrift. \n trennt Zeilen.
-Erlaubte media: $IDS. Nimm $MEDIA, außer die Beschreibung verlangt ein anderes.
+Erlaubte media: $IDS. Nimm $MEDIA mit orientation $ORI und dieser Fläche; der Nutzer hat das Format gewählt, du änderst es nicht.
 
 Weitere Objekte und Eigenschaften (alles außer type, x, y, w, h ist optional):
 - text: "invert":true = weiße Schrift auf schwarzem Kasten (Kasten = x,y,w,h); "underline":true = unterstrichen; "valign":"top"|"middle"|"bottom" (Textblock im Kasten, Standard middle); "line_spacing" 0.7–2 (Standard 1); "spacing" -1–10 pt Zeichenabstand (Standard 0); "align":"left"|"center"|"right"; "bold", "italic".
@@ -37,24 +37,54 @@ Regeln:
 - Spätere Objekte liegen über früheren (Flächen zuerst, Text danach).
 - Rahmen und Linien mindestens 1,5 stark. Keine Linien durch Text. Keine Bilder, kein Grau."#;
 
-fn system_prompt(media_id: &str) -> anyhow::Result<String> {
+/// The canvas (width, height as read) the format gives to a text.
+fn canvas_of(media_id: &str, format: Format, text: &str) -> anyhow::Result<(f32, f32)> {
+    Ok(crate::suggest::canvas_for(media(media_id)?, format, text))
+}
+
+/// The format with the canvas length made concrete on endless tape, as the model must know it.
+fn resolved(media_id: &str, format: Format, text: &str) -> anyhow::Result<Format> {
+    let m = media(media_id)?;
+    let (w, h) = canvas_of(media_id, format, text)?;
+    Ok(Format { length: m.endless().then_some(if format.orientation == Orientation::Portrait { h } else { w }), ..format })
+}
+
+fn system_prompt(media_id: &str, format: Format, text: &str) -> anyhow::Result<String> {
     let m = media(media_id)?;
     let ids: Vec<_> = MEDIA.iter().map(|m| m.id).collect();
-    let cross = m.cross();
-    let long = m.long().map(|l| format!("{l:.1}")).unwrap_or_else(|| "frei (Endlosrolle, 150 bis 400 passend zur Textmenge)".into());
+    let (cw, ch) = canvas_of(media_id, format, text)?;
+    let ori = if format.orientation == Orientation::Portrait { "portrait" } else { "landscape" };
+    let length = if m.endless() { format!(",\"length\":{}", if format.orientation == Orientation::Portrait { ch } else { cw }.round()) } else { String::new() };
+    let endless = match (m.endless(), format.orientation) {
+        (false, _) => String::new(),
+        (true, Orientation::Portrait) => " Endlosrolle: ein flacher Streifen quer zur Rolle, der Text läuft über die Breite; eine Zeile Titel, höchstens eine kleine Zeile Zusatz.".into(),
+        (true, Orientation::Landscape) => " Endlosrolle: ein langes Band, der Text läuft längs der Rolle.".into(),
+    };
     Ok(PROMPT
         .replace("$MEDIA", media_id)
-        .replace("$TW", &format!("{:.0}", m.long().unwrap_or(200.0) - 12.0))
-        .replace("$TH", &format!("{:.0}", cross * 0.58))
-        .replace("$SY", &format!("{:.0}", cross * 0.66))
-        .replace("$SH", &format!("{:.0}", cross * 0.28))
-        .replace("$LONG", &long)
-        .replace("$CROSS", &format!("{cross:.1}"))
+        .replace("$ORI", ori)
+        .replace("$LENGTH", &length)
+        .replace("$ENDLESS", &endless)
+        .replace("$TW", &format!("{:.0}", cw - 12.0))
+        .replace("$TH", &format!("{:.0}", ch * 0.58))
+        .replace("$SY", &format!("{:.0}", ch * 0.66))
+        .replace("$SH", &format!("{:.0}", ch * 0.28))
+        .replace("$LONG", &format!("{cw:.1}"))
+        .replace("$CROSS", &format!("{ch:.1}"))
         .replace("$IDS", &ids.join(", ")))
 }
 
+/// Whatever the model answered, the label gets the chosen medium, orientation and length.
+fn conform(mut label: Label, media_id: &str, format: Format) -> Label {
+    if label.media == media_id {
+        label.orientation = format.orientation;
+        label.length = format.length;
+    }
+    label
+}
+
 /// Built-in layouts as few-shot examples; one line each, in the media's own measures.
-fn examples(media_id: &str) -> String {
+fn examples(media_id: &str, format: Format) -> String {
     let round = |v: f32| (v * 10.0).round() / 10.0;
     let mut out = String::from("Beispiele für gute Gestaltung (nur die Form, die Texte nie übernehmen):\n");
     for (name, title, detail) in [
@@ -63,7 +93,7 @@ fn examples(media_id: &str) -> String {
         ("Doppelrahmen", "Keller", "Hobbyraum"),
         ("Invertiert", "Vorsicht", "heiß"),
     ] {
-        let Some(mut label) = crate::suggest::layout(media_id, name, title, detail, None) else { continue };
+        let Some(mut label) = crate::suggest::layout(media_id, format, name, title, detail, None) else { continue };
         for o in &mut label.objects {
             (o.x, o.y, o.w, o.h) = (round(o.x), round(o.y), round(o.w), round(o.h));
         }
@@ -106,16 +136,17 @@ pub fn parse_variants(reply: &str) -> anyhow::Result<Vec<Label>> {
 }
 
 /// Up to three differently designed labels for one description.
-pub fn variants(settings: &Settings, description: &str, media_id: &str) -> anyhow::Result<Vec<Label>> {
+pub fn variants(settings: &Settings, description: &str, media_id: &str, format: Format) -> anyhow::Result<Vec<Label>> {
     ensure_configured(settings)?;
+    let format = resolved(media_id, format, description)?;
     let system = format!(
         "{}\n{}\n{}\nLiefere DREI deutlich verschiedene Entwürfe als {{\"labels\":[…,…,…]}}. Sie unterscheiden sich im Aufbau, nicht nur in fett/normal oder leicht verschobenen Positionen: 1) schlicht, nur Typografie (Titel groß, Zusatz klein), 2) mit passendem Symbol links oder rechts, 3) mit Gestaltungselement (schwarzer Balken, Linie, Doppelrahmen oder gestrichelter Rahmen, auch weiß auf schwarz); wähle es passend zum Inhalt (Warnung: weiß auf schwarz, Adresse: Rahmen, Vorrat: Linie oder Balken). Alle drei enthalten dieselben Angaben. Alle in Helvetica.",
-        system_prompt(media_id)?,
+        system_prompt(media_id, format, description)?,
         symbol_list(),
-        examples(media_id)
+        examples(media_id, format)
     );
     let messages = [json!({"role": "system", "content": system}), json!({"role": "user", "content": description})];
-    parse_variants(&chat(settings, &messages)?)
+    Ok(parse_variants(&chat(settings, &messages)?)?.into_iter().map(|l| conform(l, media_id, format)).collect())
 }
 
 /// Change an existing label as asked ("größer", "mit Rahmen"). Pictures stay.
@@ -123,12 +154,19 @@ pub fn refine(settings: &Settings, label: &Label, instruction: &str) -> anyhow::
     ensure_configured(settings)?;
     let (pictures, rest): (Vec<_>, Vec<_>) = label.objects.iter().cloned().partition(|o| matches!(o.kind, Kind::Image { .. }));
     let without = Label { objects: rest, ..label.clone() };
-    let system = format!("{}\n{}\nDu änderst das gegebene Etikett. Setze den Wunsch sichtbar um und lass alles andere unverändert; Eigenschaften, die der Wunsch nicht betrifft, bleiben wie sie sind. „Größer“ heißt: den Kasten des Titels vergrößern und Nachbarn passend verschieben. Antworte mit genau einem Etikett.", system_prompt(&label.media)?, symbol_list());
+    let format = Format::of(label);
+    let own = resolved(&label.media, format, &label_text(label))?;
+    let system = format!("{}\n{}\nDu änderst das gegebene Etikett. Setze den Wunsch sichtbar um und lass alles andere unverändert; Eigenschaften, die der Wunsch nicht betrifft, bleiben wie sie sind. „Größer“ heißt: den Kasten des Titels vergrößern und Nachbarn passend verschieben. Antworte mit genau einem Etikett.", system_prompt(&label.media, own, &label_text(label))?, symbol_list());
     let user = format!("Etikett: {}\nÄnderung: {instruction}", serde_json::to_string(&without)?);
     let messages = [json!({"role": "system", "content": system}), json!({"role": "user", "content": user})];
-    let mut result = parse_reply(&chat(settings, &messages)?)?;
+    let mut result = conform(parse_reply(&chat(settings, &messages)?)?, &label.media, format);
     result.objects.splice(0..0, pictures);
     Ok(result)
+}
+
+/// The texts of a label, one per line, to size an automatic canvas.
+fn label_text(label: &Label) -> String {
+    label.objects.iter().filter_map(|o| if let Kind::Text { text, .. } = &o.kind { Some(text.as_str()) } else { None }).collect::<Vec<_>>().join("\n")
 }
 
 fn ensure_configured(settings: &Settings) -> anyhow::Result<()> {
@@ -156,19 +194,20 @@ fn chat(settings: &Settings, messages: &[Value]) -> anyhow::Result<String> {
     value["choices"][0]["message"]["content"].as_str().map(str::to_string).context("KI-Antwort ohne Inhalt")
 }
 
-pub fn generate(settings: &Settings, description: &str, media_id: &str) -> anyhow::Result<Label> {
+pub fn generate(settings: &Settings, description: &str, media_id: &str, format: Format) -> anyhow::Result<Label> {
     ensure_configured(settings)?;
+    let format = resolved(media_id, format, description)?;
     let mut messages = vec![
-        json!({"role": "system", "content": format!("{}\n{}", system_prompt(media_id)?, examples(media_id))}),
+        json!({"role": "system", "content": format!("{}\n{}", system_prompt(media_id, format, description)?, examples(media_id, format))}),
         json!({"role": "user", "content": description}),
     ];
     let reply = chat(settings, &messages)?;
     match parse_reply(&reply) {
-        Ok(label) => Ok(label),
+        Ok(label) => Ok(conform(label, media_id, format)),
         Err(error) => {
             messages.push(json!({"role": "assistant", "content": reply}));
             messages.push(json!({"role": "user", "content": format!("Ungültig: {error:#}. Antworte nur mit korrigiertem JSON.")}));
-            parse_reply(&chat(settings, &messages)?)
+            Ok(conform(parse_reply(&chat(settings, &messages)?)?, media_id, format))
         }
     }
 }
@@ -177,6 +216,10 @@ pub fn generate(settings: &Settings, description: &str, media_id: &str) -> anyho
 mod tests {
     use super::*;
     use crate::model::LineStyle;
+
+    fn std(id: &str) -> Format {
+        Format::standard(media(id).unwrap())
+    }
 
     #[test]
     fn reply_with_code_fence_is_accepted() {
@@ -239,12 +282,12 @@ mod tests {
     #[test]
     fn prompt_documents_every_option_and_examples_are_valid() {
         for m in MEDIA {
-            let prompt = system_prompt(m.id).unwrap();
+            let prompt = system_prompt(m.id, Format::standard(m), "Kiste").unwrap();
             for key in ["invert", "underline", "\"line\"", "\"style\"", "dashed", "dotted", "double", "fill", "radius", "stroke", "{datum}", "Ziffern", "Bilder", "\"code\"", "WIFI:T:WPA", "ean13", "code128", "{datum+365}", "{zeit}", "{nr}", "numbering", "valign", "line_spacing", "spacing", "gesperrt", "ellipse", "Kreis"] {
                 assert!(prompt.contains(key), "{key}");
             }
             assert!(!prompt.contains('$'), "unfilled placeholder");
-            let shots = examples(m.id);
+            let shots = examples(m.id, Format::standard(m));
             let labels: Vec<_> = shots.lines().skip(1).collect();
             assert_eq!(labels.len(), 4);
             for line in labels {
@@ -253,12 +296,12 @@ mod tests {
             }
         }
         // Few-shot examples use the new options.
-        let shots = examples("29x90");
+        let shots = examples("29x90", std("29x90"));
         for key in ["\"invert\":true", "\"type\":\"line\"", "\"style\":\"double\""] {
             assert!(shots.contains(key), "{key}");
         }
-        println!("prompt {} chars, examples {}", system_prompt("29x90").unwrap().chars().count(), shots.chars().count());
-        assert!(system_prompt("29x90").unwrap().chars().count() < 4300);
+        println!("prompt {} chars, examples {}", system_prompt("29x90", std("29x90"), "Kiste").unwrap().chars().count(), shots.chars().count());
+        assert!(system_prompt("29x90", std("29x90"), "Kiste").unwrap().chars().count() < 4300);
     }
 
     #[test]
@@ -269,7 +312,7 @@ mod tests {
         let label = parse_reply(reply).unwrap();
         assert!(matches!(&label.objects[0].kind, Kind::Code { data, .. } if data.starts_with("WIFI:")));
         assert!(parse_reply(&reply.replace("\"w\":60", "\"w\":3")).is_err(), "too small");
-        let prompt = system_prompt("29x90").unwrap();
+        let prompt = system_prompt("29x90", std("29x90"), "Kiste").unwrap();
         for key in ["QR-Code mit Link", "WLAN-QR-Code", "Strichcode 4012345678901", "nur mit genannten Angaben"] {
             assert!(prompt.contains(key), "{key}");
         }
@@ -295,7 +338,7 @@ mod tests {
         let settings = Settings { ai_base_url: var("OPENLABELR_LIVE_URL"), ai_model: var("OPENLABELR_LIVE_MODEL"), ..Default::default() };
         let text_of = |l: &Label| -> String { l.objects.iter().filter_map(|o| if let Kind::Text { text, .. } = &o.kind { Some(text.as_str()) } else { None }).collect::<Vec<_>>().join(" ") };
         let framed = |style: LineStyle, stroke: f32| {
-            let mut l = crate::suggest::layout("29x90", "Rahmen", "Apfelmus", "heute", None).unwrap();
+            let mut l = crate::suggest::layout("29x90", std("29x90"), "Rahmen", "Apfelmus", "heute", None).unwrap();
             if let Some(Kind::Rect { style: s, stroke: w, .. }) = l.objects.iter_mut().map(|o| &mut o.kind).find(|k| matches!(k, Kind::Rect { .. })) {
                 (*s, *w) = (style, stroke);
             }
@@ -324,7 +367,7 @@ mod tests {
         let r = refine(&settings, &base, "Titel unterstreichen").unwrap();
         if !r.objects.iter().any(|o| matches!(o.kind, Kind::Text { underline: true, .. })) { failures.push("Titel unterstreichen".into()); }
         out.push(r);
-        let plain = crate::suggest::layout("29x90", "Mit Zeile", "Apfelmus", "heute", None).unwrap();
+        let plain = crate::suggest::layout("29x90", std("29x90"), "Mit Zeile", "Apfelmus", "heute", None).unwrap();
         let r = refine(&settings, &plain, "Linie zwischen Titel und Zusatz").unwrap();
         if !r.objects.iter().any(|o| matches!(o.kind, Kind::Line { .. })) { failures.push("Linie zwischen Titel und Zusatz".into()); }
         out.push(r);
@@ -353,7 +396,7 @@ mod tests {
         check("Text nach oben", &plain, &|l| l.objects.iter().any(|o| matches!(o.kind, Kind::Text { valign: crate::model::VAlign::Top, .. })), &mut failures);
 
         // Numbers become digits.
-        let all = variants(&settings, "sechs Flaschen Apfelsaft, dritter Mai", "29x90").unwrap();
+        let all = variants(&settings, "sechs Flaschen Apfelsaft, dritter Mai", "29x90", std("29x90")).unwrap();
         for l in &all {
             let t = text_of(l);
             if !t.contains('6') || t.to_lowercase().contains("sechs") || !t.contains("3. Mai") { failures.push(format!("Ziffern: {t}")); }
@@ -365,7 +408,7 @@ mod tests {
             ("Warnschild Sicherungskasten: vor dem Öffnen Hauptschalter aus", "29x90"),
             ("Kiste Weihnachtsdeko Dachboden Nummer 3", "62x100"),
         ] {
-            out.extend(variants(&settings, input, media_id).unwrap());
+            out.extend(variants(&settings, input, media_id, std(media_id)).unwrap());
         }
         let json = serde_json::to_string(&out).unwrap();
         println!("{json}");
@@ -402,7 +445,7 @@ mod tests {
             }
         });
         let settings = Settings { ai_base_url: format!("http://127.0.0.1:{port}/v1"), ai_model: "m".into(), ..Default::default() };
-        assert_eq!(generate(&settings, "Mus", "29x90").unwrap().media, "29x90");
+        assert_eq!(generate(&settings, "Mus", "29x90", std("29x90")).unwrap().media, "29x90");
         server.join().unwrap();
     }
 }

@@ -1,7 +1,7 @@
 //! Actions shared by app, CLI and MCP, so the three behave the same.
 
 use crate::library::{safe_name, Library};
-use crate::model::{media, today, Kind, Label, Object, Orientation};
+use crate::model::{media, today, Format, Kind, Label, Object, Orientation, MIN_TAPE_PT};
 use crate::render::Renderer;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -17,6 +17,31 @@ pub struct Source {
     pub values: BTreeMap<String, String>,
     /// First number of `{nr}`, instead of the label's own.
     pub start: Option<i64>,
+    /// Format of a text label: `Portrait` is a strip across an endless roll, `Landscape` text along it.
+    pub orientation: Option<Orientation>,
+    /// Endless roll: fixed height of the strip (length of the band) in mm; shorter than 12.7 mm becomes 12.7 mm.
+    pub height_mm: Option<f32>,
+}
+
+impl Source {
+    /// The format asked for, on top of the roll's standard. Only a text label can take one.
+    fn format(&self, media_id: &str) -> anyhow::Result<Format> {
+        let m = media(media_id)?;
+        let standard = Format::standard(m);
+        if self.orientation.is_none() && self.height_mm.is_none() {
+            return Ok(standard);
+        }
+        anyhow::ensure!(self.text.is_some(), "Ausrichtung und Höhe gelten nur für Text (nicht für Vorlagen, Dateien oder fertige Etiketten)");
+        let length = match self.height_mm {
+            None => None,
+            Some(mm) => {
+                anyhow::ensure!(m.endless(), "Die Höhe gibt es nur bei Endlosrollen (29, 62)");
+                anyhow::ensure!(mm.is_finite() && mm <= 980.0, "Höhe außerhalb 12,7–980 mm");
+                Some(crate::edit::to_pt(mm).max(MIN_TAPE_PT))
+            }
+        };
+        Ok(Format { orientation: self.orientation.unwrap_or(standard.orientation), length })
+    }
 }
 
 /// A label showing one picture as large as the printable area allows.
@@ -98,6 +123,7 @@ pub fn select_page(labels: Vec<Label>, page: Option<usize>) -> anyhow::Result<Ve
 pub fn resolve(library: &Library, source: &Source) -> anyhow::Result<Label> {
     check_sources(source)?;
     let media_id = source.media.as_deref().unwrap_or("29x90");
+    source.format(media_id)?;
     let label = if let Some(name) = &source.template {
         let mut label = library.load(name)?;
         if let Some(id) = &source.media {
@@ -105,7 +131,7 @@ pub fn resolve(library: &Library, source: &Source) -> anyhow::Result<Label> {
         }
         label
     } else if let Some(text) = &source.text {
-        Label::text(media_id, text)?
+        Label::text_in(media_id, source.format(media_id)?, text)?
     } else if let Some(file) = &source.file {
         image_label(library, Path::new(file), media_id)?
     } else {

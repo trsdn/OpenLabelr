@@ -148,7 +148,13 @@ Bilder aus der Bibliothek verwenden.
 ### Etikettformat
 
 `{"media":"29x90","orientation":"landscape","objects":[…]}`; alle Maße in Punkt (1/72 Zoll),
-Ursprung oben links. Jedes Objekt hat `type`, `x`, `y`, `w`, `h` (optional `rotation`, im
+Ursprung oben links, so wie das Etikett gelesen wird. Auf Endlosrollen ist `portrait` ein
+**Streifen** (Text quer über die Rolle, Standard), `landscape` ein **Band** (Text längs der Rolle);
+`length` (nur Endlos, Punkt) ist die Höhe des Streifens bzw. Länge des Bandes, ohne `length` richtet sie
+sich nach dem Inhalt (mindestens 12,7 mm). Gestanzt ist `landscape` quer, `portrait` hochkant.
+Ein Streifen mit einer Zeile ist 15 mm hoch und verbraucht dazu 3 mm Vorlauf an jedem Ende. CLI:
+`--text … --media 62 --hoehe 25` (Streifen 25 mm hoch), `--band` (Band), `--hoch` (gestanzt hochkant);
+MCP: `orientation` und `height_mm` neben `text`. Jedes Objekt hat `type`, `x`, `y`, `w`, `h` (optional `rotation`, im
 Uhrzeigersinn) und je nach Typ:
 
 | `type` | Eigenschaften (Standard) |

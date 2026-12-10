@@ -150,7 +150,7 @@ impl Renderer {
         let cross = m.cross();
         let long = match (m.long(), label.length) {
             (Some(fixed), _) => fixed,
-            (None, Some(len)) => len,
+            (None, Some(len)) => len.max(crate::model::MIN_TAPE_PT),
             (None, None) => self.auto_length(label, cross),
         };
         Ok(match label.orientation {
@@ -683,8 +683,9 @@ mod tests {
     #[test]
     fn continuous_tape_grows_with_text() {
         let mut r = renderer();
-        let short = r.render(&Label::text("62", "Ab").unwrap()).unwrap();
-        let long = r.render(&Label::text("62", "Ein sehr viel längerer Text").unwrap()).unwrap();
+        let band = crate::model::Format { orientation: Orientation::Landscape, length: None };
+        let short = r.render(&Label::text_in("62", band, "Ab").unwrap()).unwrap();
+        let long = r.render(&Label::text_in("62", band, "Ein sehr viel längerer Text").unwrap()).unwrap();
         assert!(long.width > 2 * short.width);
         assert_eq!(short.height, long.height);
     }

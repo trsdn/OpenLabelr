@@ -1,6 +1,6 @@
 //! Finished labels for a typed line: from existing templates and built-in layouts.
 
-use crate::model::{default_font, media, Align, Kind, Label, LineStyle, Object, Orientation, Symbology};
+use crate::model::{default_font, media, strip_height, Align, Format, Kind, Label, LineStyle, Media, Object, Orientation, Symbology};
 use crate::symbols;
 
 pub struct Suggestion {
@@ -84,10 +84,10 @@ fn dated(text: &str) -> String {
 }
 
 /// Layouts for fields a model has already sorted out; `symbol` goes first.
-pub fn from_parts(title: &str, detail: &str, symbol: Option<u32>, media_id: &str) -> Vec<Suggestion> {
+pub fn from_parts(title: &str, detail: &str, symbol: Option<u32>, media_id: &str, format: Format) -> Vec<Suggestion> {
     let (title, detail) = (crate::numbers::digits(title.trim()), dated(&crate::numbers::digits(detail)));
     let codes = symbol.map(|c| vec![c]).unwrap_or_else(|| symbols::find(&format!("{title} {detail}")));
-    let mut all = layouts(media_id, &title, &detail, &codes).unwrap_or_default();
+    let mut all = layouts(media_id, format, &title, &detail, &codes).unwrap_or_default();
     all.retain(|s| s.source != "Groß" && s.source != "Mit Symbol 2");
     all.sort_by_key(|s| s.source != "Mit Symbol");
     all.truncate(2);
@@ -95,9 +95,9 @@ pub fn from_parts(title: &str, detail: &str, symbol: Option<u32>, media_id: &str
 }
 
 /// One built-in layout by name, filled with the given parts.
-pub fn layout(media_id: &str, name: &str, title: &str, detail: &str, symbol: Option<u32>) -> Option<Label> {
+pub fn layout(media_id: &str, format: Format, name: &str, title: &str, detail: &str, symbol: Option<u32>) -> Option<Label> {
     let codes: Vec<u32> = symbol.into_iter().collect();
-    layouts(media_id, title, &dated(detail), &codes).ok()?.into_iter().find(|s| s.source == name).map(|s| s.label)
+    layouts(media_id, format, title, &dated(detail), &codes).ok()?.into_iter().find(|s| s.source == name).map(|s| s.label)
 }
 
 fn text(x: f32, y: f32, w: f32, h: f32, content: &str, bold: bool, align: Align) -> Object {
@@ -120,19 +120,43 @@ fn styled(x: f32, y: f32, w: f32, h: f32, content: &str, bold: bool, align: Alig
     }
 }
 
-fn layouts(media_id: &str, title: &str, detail: &str, codes: &[u32]) -> anyhow::Result<Vec<Suggestion>> {
+/// The canvas (width, height as read) a format gives to this text. Endless tape keeps a fixed length;
+/// "automatic" picks one that suits the text: a strip by its number of lines, a band by its longest line.
+/// `extra` is room the layout needs beside the text.
+pub fn canvas(m: &Media, format: Format, longest: usize, lines: usize, extra: f32) -> (f32, f32) {
+    let long = format.length.unwrap_or_else(|| match format.orientation {
+        Orientation::Portrait => strip_height(lines),
+        Orientation::Landscape => (longest as f32 * m.cross() * 0.34 + extra).clamp(110.0, 600.0),
+    });
+    m.canvas(format.orientation, long)
+}
+
+/// The canvas of a format for a text as the layouts will see it (title and detail split off).
+pub fn canvas_for(m: &Media, format: Format, text: &str) -> (f32, f32) {
+    let (title, detail) = split(text);
+    canvas(m, format, title.chars().count().max(detail.chars().count()), line_count(&title, &detail), 0.0)
+}
+
+/// The label of a layout on its canvas; `canvas` as returned by [`canvas`].
+fn wrap(m: &Media, format: Format, (w, h): (f32, f32), source: &str, objects: Vec<Object>) -> Suggestion {
+    let length = m.endless().then_some(if format.orientation == Orientation::Portrait { h } else { w });
+    Suggestion { source: source.into(), label: Label { media: m.id.into(), orientation: format.orientation, length, numbering: Default::default(), objects } }
+}
+
+fn line_count(title: &str, detail: &str) -> usize {
+    title.lines().count().max(1) + detail.lines().count()
+}
+
+fn layouts(media_id: &str, format: Format, title: &str, detail: &str, codes: &[u32]) -> anyhow::Result<Vec<Suggestion>> {
     let m = media(media_id)?;
-    let h = m.cross();
-    // Endless tape gets a length that suits the amount of text.
-    let longest = title.chars().count().max(detail.chars().count()) as f32;
-    let w = m.long().unwrap_or((longest * h * 0.34).clamp(110.0, 600.0));
-    let length = m.page_length.is_none().then_some(w);
-    let make = |source: &str, objects: Vec<Object>| Suggestion {
-        source: source.into(),
-        label: Label { media: m.id.into(), orientation: Orientation::Landscape, length, numbering: Default::default(), objects },
-    };
+    let longest = title.chars().count().max(detail.chars().count());
+    let size @ (w, h) = canvas(m, format, longest, line_count(title, detail), 0.0);
+    let make = |source: &str, objects: Vec<Object>| wrap(m, format, size, source, objects);
     let below = if detail.is_empty() { "{datum}" } else { detail };
     let pad = 4.0;
+    // Too flat for two stacked lines of text (a strip under 16 mm): title and detail stand side by side.
+    let flat = h < 46.0 && w > 2.0 * h;
+    let tall = w < h;
 
     let both = if detail.is_empty() { title.into() } else { format!("{title}\n{detail}") };
     let rect = |x: f32, y: f32, w: f32, h: f32, stroke: f32, radius: f32, style: LineStyle| Object {
@@ -143,39 +167,49 @@ fn layouts(media_id: &str, title: &str, detail: &str, codes: &[u32]) -> anyhow::
         rotation: 0.0,
         kind: Kind::Rect { stroke, radius, style, fill: false, shape: Default::default() },
     };
-    let symbol = |x: f32, size: f32, code: u32| Object {
-        x,
-        y: (h - size) / 2.0,
-        w: size,
-        h: size,
-        rotation: 0.0,
-        kind: Kind::Symbol { font: symbols::FONT.into(), code },
+    let symbol = |x: f32, y: f32, size: f32, code: u32| Object { x, y, w: size, h: size, rotation: 0.0, kind: Kind::Symbol { font: symbols::FONT.into(), code } };
+    // Title and detail in a box: stacked, or side by side when flat (title gets 62 % of the width).
+    let duo = |x: f32, bw: f32, align: Align| -> Vec<Object> {
+        if detail.is_empty() {
+            vec![text(x, 4.0, bw, h - 8.0, title, true, align)]
+        } else if flat {
+            vec![text(x, 3.0, bw * 0.62, h - 6.0, title, true, align), text(x + bw * 0.66, 3.0, bw * 0.34, h - 6.0, detail, false, align)]
+        } else {
+            vec![text(x, 3.0, bw, h * 0.6, title, true, align), text(x, h * 0.66, bw, h * 0.28, detail, false, align)]
+        }
     };
 
     let mut all = vec![make("Groß", vec![text(pad, 2.0, w - 2.0 * pad, h - 4.0, &both, true, Align::Center)])];
-    all.push(make(
-        "Mit Zeile",
-        vec![
-            text(pad, 2.0, w - 2.0 * pad, h * 0.62, title, true, Align::Center),
-            text(pad, h * 0.68, w - 2.0 * pad, h * 0.27, below, false, Align::Center),
-        ],
-    ));
-    let icon = (h - 8.0).min(w * 0.3);
-    let left = icon + 3.0 * pad;
+    if flat && !detail.is_empty() {
+        all.push(make("Mit Zeile", duo(pad, w - 2.0 * pad, Align::Center)));
+    } else {
+        all.push(make(
+            "Mit Zeile",
+            vec![
+                text(pad, 2.0, w - 2.0 * pad, h * 0.62, title, true, Align::Center),
+                text(pad, h * 0.68, w - 2.0 * pad, h * 0.27, below, false, Align::Center),
+            ],
+        ));
+    }
     for (n, &code) in codes.iter().take(2).enumerate() {
-        let mut objects = vec![symbol(pad, icon, code)];
-        if detail.is_empty() {
-            objects.push(text(left, 4.0, w - left - pad, h - 8.0, title, true, Align::Left));
+        let mut objects;
+        if tall {
+            // Symbol above, text below.
+            let icon = (w - 8.0).min(h * 0.4);
+            objects = vec![symbol((w - icon) / 2.0, pad, icon, code)];
+            let top = icon + 2.0 * pad;
+            objects.push(text(pad, top, w - 2.0 * pad, if detail.is_empty() { h - top - pad } else { (h - top) * 0.6 }, title, true, Align::Center));
+            if !detail.is_empty() {
+                objects.push(text(pad, top + (h - top) * 0.64, w - 2.0 * pad, (h - top) * 0.3, detail, false, Align::Center));
+            }
         } else {
-            objects.push(text(left, 3.0, w - left - pad, h * 0.6, title, true, Align::Left));
-            objects.push(text(left, h * 0.66, w - left - pad, h * 0.28, detail, false, Align::Left));
+            let icon = (h - 8.0).min(w * 0.3);
+            let left = icon + 3.0 * pad;
+            objects = vec![symbol(pad, (h - icon) / 2.0, icon, code)];
+            objects.extend(duo(left, w - left - pad, Align::Left));
         }
         // Sources identify tiles, so the second symbol layout needs its own name.
-        if n == 0 {
-            all.push(make("Mit Symbol", objects));
-        } else {
-            all.push(make("Mit Symbol 2", objects));
-        }
+        all.push(make(if n == 0 { "Mit Symbol" } else { "Mit Symbol 2" }, objects));
     }
     all.push(make(
         "Rahmen",
@@ -183,14 +217,24 @@ fn layouts(media_id: &str, title: &str, detail: &str, codes: &[u32]) -> anyhow::
     ));
     all.push(make("Invertiert", vec![inverted(1.0, 1.0, w - 2.0, h - 2.0, &both, true, Align::Center)]));
     if !detail.is_empty() {
-        all.push(make(
-            "Banner",
-            vec![inverted(1.0, 1.0, w - 2.0, h * 0.56, title, true, Align::Center), text(pad, h * 0.62, w - 2.0 * pad, h * 0.34, detail, false, Align::Center)],
-        ));
+        if flat {
+            let box_w = (w - 2.0) * 0.55;
+            all.push(make("Banner", vec![inverted(1.0, 1.0, box_w, h - 2.0, title, true, Align::Center), text(box_w + 2.0 * pad, 3.0, w - box_w - 3.0 * pad, h - 6.0, detail, false, Align::Center)]));
+        } else {
+            all.push(make(
+                "Banner",
+                vec![inverted(1.0, 1.0, w - 2.0, h * 0.56, title, true, Align::Center), text(pad, h * 0.62, w - 2.0 * pad, h * 0.34, detail, false, Align::Center)],
+            ));
+        }
     }
     let rule = |y: f32| Object { x: pad, y, w: w - 2.0 * pad, h: 4.0, rotation: 0.0, kind: Kind::Line { stroke: 1.5, style: LineStyle::Solid } };
     if detail.is_empty() {
         all.push(make("Mit Linie", vec![text(pad, 2.0, w - 2.0 * pad, h * 0.72, title, true, Align::Center), rule(h * 0.8)]));
+    } else if flat {
+        // A vertical rule between title and detail.
+        let cut = w * 0.6;
+        let bar = Object { x: cut - 2.0, y: 4.0, w: 4.0, h: h - 8.0, rotation: 0.0, kind: Kind::Line { stroke: 1.5, style: LineStyle::Solid } };
+        all.push(make("Mit Linie", vec![text(pad, 3.0, cut - 2.0 * pad, h - 6.0, title, true, Align::Center), bar, text(cut + pad, 3.0, w - cut - 2.0 * pad, h - 6.0, detail, false, Align::Center)]));
     } else {
         all.push(make(
             "Mit Linie",
@@ -202,15 +246,22 @@ fn layouts(media_id: &str, title: &str, detail: &str, codes: &[u32]) -> anyhow::
         ));
     }
     if let Some(&code) = codes.first() {
-        let right = w - icon - pad;
-        let mut objects = Vec::new();
-        if detail.is_empty() {
-            objects.push(text(pad, 4.0, right - 2.0 * pad, h - 8.0, title, true, Align::Right));
+        let mut objects;
+        if tall {
+            // Text above, symbol below.
+            let icon = (w - 8.0).min(h * 0.4);
+            let room = h - icon - 3.0 * pad;
+            objects = vec![text(pad, pad, w - 2.0 * pad, if detail.is_empty() { room } else { room * 0.6 }, title, true, Align::Center)];
+            if !detail.is_empty() {
+                objects.push(text(pad, pad + room * 0.64, w - 2.0 * pad, room * 0.34, detail, false, Align::Center));
+            }
+            objects.push(symbol((w - icon) / 2.0, h - icon - pad, icon, code));
         } else {
-            objects.push(text(pad, 3.0, right - 2.0 * pad, h * 0.6, title, true, Align::Right));
-            objects.push(text(pad, h * 0.66, right - 2.0 * pad, h * 0.28, detail, false, Align::Right));
+            let icon = (h - 8.0).min(w * 0.3);
+            let right = w - icon - pad;
+            objects = duo(pad, right - 2.0 * pad, Align::Right);
+            objects.push(symbol(right, (h - icon) / 2.0, icon, code));
         }
-        objects.push(symbol(right, icon, code));
         all.push(make("Symbol rechts", objects));
     }
     all.push(make(
@@ -287,22 +338,24 @@ fn find_url(input: &str) -> Option<(String, String)> {
 }
 
 /// A QR code of the web address in the typed text, left or right, with the remaining text beside it.
-fn qr_layouts(input: &str, media_id: &str) -> Vec<Suggestion> {
+fn qr_layouts(input: &str, media_id: &str, format: Format) -> Vec<Suggestion> {
     let (Some((url, rest)), Ok(m)) = (find_url(input), media(media_id)) else { return Vec::new() };
     let (mut title, detail) = split(&rest);
     if title.is_empty() {
         title = url.trim_start_matches("https://").trim_start_matches("http://").trim_end_matches('/').into();
     }
-    let (h, pad) = (m.cross(), 4.0);
-    let longest = title.chars().count().max(detail.chars().count()) as f32;
-    let w = m.long().unwrap_or((longest * h * 0.34 + (h - 8.0) + 6.0 * pad).clamp(110.0, 600.0));
-    let length = m.page_length.is_none().then_some(w);
-    let wrap = |source: &str, objects: Vec<Object>| Suggestion {
-        source: source.into(),
-        label: Label { media: m.id.into(), orientation: Orientation::Landscape, length, numbering: Default::default(), objects },
+    let pad = 4.0;
+    let longest = title.chars().count().max(detail.chars().count());
+    // A band needs room for the code beside the text; a strip is as high as the code needs.
+    let extra = m.cross() - 8.0 + 6.0 * pad;
+    let format_h = match (format.orientation, format.length) {
+        (Orientation::Portrait, None) => Format { length: Some(strip_height(line_count(&title, &detail)).max(if m.cross() < 120.0 { 120.0 } else { strip_height(2) })), ..format },
+        _ => format,
     };
+    let size @ (w, h) = canvas(m, format_h, longest, line_count(&title, &detail), extra);
+    let make = |source: &str, objects: Vec<Object>| wrap(m, format_h, size, source, objects);
     let qr = |x: f32, y: f32, side: f32| Object { x, y, w: side, h: side, rotation: 0.0, kind: Kind::Code { data: url.clone(), symbology: Symbology::Qr } };
-    let all = if w >= h {
+    let all = if w >= h && w - (h - 8.0) - 4.0 * pad >= 60.0 {
         // Wide label: code beside the text.
         let side = h - 8.0;
         let room = w - side - 4.0 * pad;
@@ -314,7 +367,7 @@ fn qr_layouts(input: &str, media_id: &str) -> Vec<Suggestion> {
                 objects.push(text(text_x, 3.0, room, h * 0.6, &title, true, align));
                 objects.push(text(text_x, h * 0.66, room, h * 0.28, &detail, false, align));
             }
-            wrap(source, objects)
+            make(source, objects)
         };
         vec![beside("Mit QR-Code", pad, side + 3.0 * pad, Align::Left), beside("QR-Code rechts", w - side - pad, pad, Align::Right)]
     } else {
@@ -327,22 +380,23 @@ fn qr_layouts(input: &str, media_id: &str) -> Vec<Suggestion> {
             if !detail.is_empty() {
                 objects.push(text(pad, text_y + th * 0.64, tw, th * 0.36, &detail, false, Align::Center));
             }
-            wrap(source, objects)
+            make(source, objects)
         };
         vec![stacked("Mit QR-Code", pad, side + 2.0 * pad), stacked("QR-Code unten", h - side - pad, pad)]
     };
     all.into_iter().filter(|s| s.label.validate().is_ok()).collect()
 }
 
-/// Everything that can be offered at once, without the AI.
-pub fn suggest(input: &str, media_id: &str, templates: &[(String, Label)]) -> Vec<Suggestion> {
+/// Everything that can be offered at once, without the AI. Layouts are built in `format`
+/// (a fixed length stays as chosen); templates keep their own.
+pub fn suggest(input: &str, media_id: &str, format: Format, templates: &[(String, Label)]) -> Vec<Suggestion> {
     let (title, detail) = split(input);
     if title.is_empty() {
         return Vec::new();
     }
     let mut out = from_templates(input, templates);
-    out.extend(qr_layouts(input, media_id));
-    out.extend(layouts(media_id, &title, &detail, &symbols::find(&format!("{title} {detail}"))).unwrap_or_default());
+    out.extend(qr_layouts(input, media_id, format));
+    out.extend(layouts(media_id, format, &title, &detail, &symbols::find(&format!("{title} {detail}"))).unwrap_or_default());
     out
 }
 
@@ -350,6 +404,10 @@ pub fn suggest(input: &str, media_id: &str, templates: &[(String, Label)]) -> Ve
 mod tests {
     use super::*;
     use crate::render::Renderer;
+
+    fn std_fmt(id: &str) -> Format {
+        Format::standard(media(id).unwrap())
+    }
 
     #[test]
     fn splits_title_and_today() {
@@ -386,7 +444,7 @@ mod tests {
         assert_eq!(split("sechs Flaschen Apfelsaft, dritter Mai"), ("6 Flaschen Apfelsaft".into(), "3. Mai".into()));
         assert_eq!(split("Keller\nzwanzig sechsundzwanzig"), ("Keller".into(), "2026".into()));
         assert_eq!(split("Ein Apfel, heute zwei Stück"), ("Ein Apfel".into(), "{datum} 2 Stück".into()));
-        let parts = from_parts("drei Komma fünf Liter", "zwölf Prozent", None, "29x90");
+        let parts = from_parts("drei Komma fünf Liter", "zwölf Prozent", None, "29x90", std_fmt("29x90"));
         assert!(parts.iter().all(|s| s.label.objects.iter().any(|o| matches!(&o.kind, Kind::Text { text, .. } if text.contains("3,5 Liter") || text == "12 %"))));
         for (input, want) in [
             ("Apfelmus mal sechs", ("Apfelmus", 6)),
@@ -412,7 +470,7 @@ mod tests {
         let mut renderer = Renderer::new(std::env::temp_dir());
         for m in crate::model::MEDIA {
             for input in ["Erdbeermarmelade, heute", "Kiste", "Sekt, trocken", "sechs Flaschen Apfelsaft, dritter Mai"] {
-                let all = suggest(input, m.id, &[]);
+                let all = suggest(input, m.id, Format::standard(m), &[]);
                 assert!(all.len() >= 6, "{} {input}", m.id);
                 let mut names: Vec<_> = all.iter().map(|s| s.source.as_str()).collect();
                 names.sort();
@@ -423,13 +481,13 @@ mod tests {
                     renderer.render(&s.label).unwrap();
                 }
             }
-            let all = suggest("Erdbeermarmelade, heute", m.id, &[]);
+            let all = suggest("Erdbeermarmelade, heute", m.id, Format::standard(m), &[]);
             let names: Vec<_> = all.iter().map(|s| s.source.as_str()).collect();
             for want in ["Groß", "Mit Zeile", "Mit Symbol", "Rahmen", "Invertiert", "Banner", "Mit Linie", "Symbol rechts", "Doppelrahmen", "Gestrichelt"] {
                 assert!(names.contains(&want), "{want} on {}", m.id);
             }
         }
-        assert!(suggest("  ", "29x90", &[]).is_empty());
+        assert!(suggest("  ", "29x90", std_fmt("29x90"), &[]).is_empty());
     }
 
     #[test]
@@ -439,9 +497,9 @@ mod tests {
         assert!(find_url("Apfelmus, wwwx und httpd").is_none());
         let mut renderer = Renderer::new(std::env::temp_dir());
         for m in crate::model::MEDIA {
-            let names = |input: &str| suggest(input, m.id, &[]).into_iter().map(|s| s.source).collect::<Vec<_>>();
+            let names = |input: &str| suggest(input, m.id, Format::standard(m), &[]).into_iter().map(|s| s.source).collect::<Vec<_>>();
             assert!(!names("Apfelmus, heute").iter().any(|n| n.contains("QR")));
-            let all = suggest("Handbuch https://example.org/handbuch", m.id, &[]);
+            let all = suggest("Handbuch https://example.org/handbuch", m.id, Format::standard(m), &[]);
             let qr: Vec<_> = all.iter().filter(|s| s.source.contains("QR-Code")).collect();
             assert_eq!(qr.len(), 2, "{}", m.id);
             for s in qr {
@@ -450,21 +508,62 @@ mod tests {
                 assert!(s.label.objects.iter().any(|o| matches!(&o.kind, Kind::Text { text, .. } if text == "Handbuch")));
                 renderer.render(&s.label).unwrap();
             }
-            let at: Vec<f32> = all.iter().filter(|s| s.source.contains("QR-Code")).map(|s| if m.long().is_none_or(|l| l >= m.cross()) { s.label.objects[0].x } else { s.label.objects[0].y }).collect();
-            assert!(at[0] < at[1], "left or top first, then right or bottom");
+            let pos: Vec<(f32, f32)> = all.iter().filter(|s| s.source.contains("QR-Code")).map(|s| (s.label.objects[0].x, s.label.objects[0].y)).collect();
+            assert!(pos[0].0 < pos[1].0 || (pos[0].0 == pos[1].0 && pos[0].1 < pos[1].1), "left or top first, then right or bottom");
         }
         // A bare address is shown as text beside its code.
-        let bare = suggest("https://example.org", "29x90", &[]);
+        let bare = suggest("https://example.org", "29x90", std_fmt("29x90"), &[]);
         assert!(matches!(&bare.iter().find(|s| s.source == "Mit QR-Code").unwrap().label.objects[1].kind, Kind::Text { text, .. } if text == "example.org"));
+    }
+
+    #[test]
+    fn strip_layouts_stay_inside_the_canvas_and_keep_the_chosen_height() {
+        let m = media("62").unwrap();
+        let mut renderer = Renderer::new(std::env::temp_dir());
+        for mm in [12.7_f32, 17.0, 25.0, 38.0] {
+            let height = crate::edit::to_pt(mm);
+            let format = Format { orientation: Orientation::Portrait, length: Some(height) };
+            for input in ["eSun PLA+ black", "Erdbeermarmelade, heute", "Handbuch https://example.org/h"] {
+                let all = suggest(input, m.id, format, &[]);
+                assert!(all.len() >= 6, "{input}");
+                for s in all {
+                    let l = &s.label;
+                    assert_eq!((l.orientation, l.length), (Orientation::Portrait, Some(height)), "{} keeps the format", s.source);
+                    let (cw, ch) = renderer.canvas_pt(l).unwrap();
+                    assert_eq!((cw, ch), (m.cross(), height), "{}", s.source);
+                    for o in &l.objects {
+                        assert!(o.x >= -0.01 && o.y >= -0.01 && o.x + o.w <= cw + 0.01 && o.y + o.h <= ch + 0.01, "{} {mm} mm {input}: {o:?} outside {cw}×{ch}", s.source);
+                    }
+                    renderer.render(l).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn automatic_strips_follow_the_lines_and_bands_the_text() {
+        let m = media("62").unwrap();
+        let strip = Format::standard(m);
+        assert_eq!(strip.orientation, Orientation::Portrait);
+        let height = |input: &str| suggest(input, m.id, strip, &[])[0].label.length.unwrap();
+        assert!(crate::edit::to_mm(height("eSun PLA+ black")) <= 25.0);
+        assert!((crate::edit::to_mm(height("eSun PLA+ black")) - 15.0).abs() < 0.2);
+        assert!((crate::edit::to_mm(height("Mus, heute")) - 24.0).abs() < 0.2);
+        assert!(height("Mus\nheute\nnoch eine Zeile") > height("Mus, heute"));
+        let band = suggest("eSun PLA+ black", m.id, Format { orientation: Orientation::Landscape, length: None }, &[]);
+        assert!(band.iter().all(|s| s.label.orientation == Orientation::Landscape && s.label.length.is_some()));
+        // A fresh text label on endless tape is a short strip, not a 62 mm high band.
+        let fresh = Label::text("62", "Text").unwrap();
+        assert!(fresh.orientation == Orientation::Portrait && crate::edit::to_mm(fresh.length.unwrap()) <= 25.0);
     }
 
     #[test]
     fn template_name_prefix_fills_the_template() {
         let templates = vec![("Gläser".to_string(), Label::text("29x90", "alt").unwrap())];
-        let first = &suggest("gläser Apfelmus", "29x90", &templates)[0];
+        let first = &suggest("gläser Apfelmus", "29x90", std_fmt("29x90"), &templates)[0];
         assert_eq!(first.source, "Vorlage Gläser");
         assert!(matches!(&first.label.objects[0].kind, Kind::Text { text, .. } if text == "Apfelmus"));
         // A word that only appears in the template offers it unchanged.
-        assert_eq!(suggest("alt", "29x90", &templates)[0].source, "Vorlage Gläser");
+        assert_eq!(suggest("alt", "29x90", std_fmt("29x90"), &templates)[0].source, "Vorlage Gläser");
     }
 }
