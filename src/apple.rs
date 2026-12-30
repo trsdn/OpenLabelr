@@ -20,9 +20,16 @@ fn helper() -> Option<PathBuf> {
     path.exists().then_some(path)
 }
 
-/// True when the helper was built into this installation.
+/// True when the helper was built into this installation and this macOS has Apple Intelligence's
+/// FoundationModels (from macOS 26); on an older system the helper would not even start.
 pub fn installed() -> bool {
-    helper().is_some()
+    static MODERN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    helper().is_some() && *MODERN.get_or_init(|| Command::new("/usr/bin/sw_vers").arg("-productVersion").output().is_ok_and(|out| supports(&String::from_utf8_lossy(&out.stdout))))
+}
+
+/// Whether a macOS version as `sw_vers` prints it is 26 or newer.
+fn supports(version: &str) -> bool {
+    version.trim().split('.').next().and_then(|major| major.parse::<u32>().ok()).is_some_and(|major| major >= 26)
 }
 
 pub fn symbol_code(name: &str) -> Option<u32> {
@@ -45,6 +52,11 @@ pub fn parts(input: &str) -> anyhow::Result<Parts> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apple_intelligence_needs_macos_26() {
+        assert!(supports("26.0") && supports("27.3.1\n") && !supports("15.6") && !supports("14.0") && !supports(""));
+    }
 
     #[test]
     fn symbol_names_resolve_to_codes() {

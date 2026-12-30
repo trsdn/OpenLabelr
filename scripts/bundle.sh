@@ -9,30 +9,20 @@ mkdir -p "$app/MacOS" "$app/Resources"
 cp target/release/openlabelr "$app/MacOS/openlabelr"
 cp assets/OpenLabelr.icns "$app/Resources/OpenLabelr.icns"
 # Apple Intelligence helper; left out if this toolchain cannot build it.
-if swiftc -O -parse-as-library apple/openlabelr-apple.swift -o "$app/MacOS/openlabelr-apple"; then
+# Without -target a helper would only start on the macOS it was built on. The app runs from
+# macOS 14; FoundationModels exists from macOS 26, and the app offers the helper only there.
+if swiftc -O -parse-as-library -target arm64-apple-macos26.0 apple/openlabelr-apple.swift -o "$app/MacOS/openlabelr-apple"; then
   helper="$app/MacOS/openlabelr-apple"
 else
   echo "warning: ohne Apple-Intelligence-Helfer gebaut" >&2
   helper=
 fi
 # PDF page renderer; unlike the Apple helper a failed build stops the bundle.
-swiftc -O apple/openlabelr-pdf.swift -o "$app/MacOS/openlabelr-pdf"
+swiftc -O -target arm64-apple-macos14.0 apple/openlabelr-pdf.swift -o "$app/MacOS/openlabelr-pdf"
 pdf_helper="$app/MacOS/openlabelr-pdf"
+# The release build (the notarization broker) assembles the bundle from the same Info.plist.
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-cat > "$app/Info.plist" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-  <key>CFBundleName</key><string>OpenLabelr</string>
-  <key>CFBundleIdentifier</key><string>app.openlabelr</string>
-  <key>CFBundleExecutable</key><string>openlabelr</string>
-  <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleIconFile</key><string>OpenLabelr</string>
-  <key>CFBundleShortVersionString</key><string>$version</string>
-  <key>NSHighResolutionCapable</key><true/>
-  <key>NSLocalNetworkUsageDescription</key><string>Für Etikett-Vorschläge von einem KI-Endpunkt in deinem Netzwerk.</string>
-</dict></plist>
-EOF
+sed "s/__VERSION__/$version/g" assets/Info.plist > "$app/Info.plist"
 # Developer ID if the keychain has one (or SIGN_IDENTITY), else ad hoc.
 identity=${SIGN_IDENTITY:-$(security find-identity -v -p codesigning | sed -n 's/.*"\(Developer ID Application: .*\)"/\1/p' | head -1)}
 if [ -n "$identity" ]; then

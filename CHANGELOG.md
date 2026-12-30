@@ -31,6 +31,9 @@ Die erste veröffentlichte Version.
 
 ### Fixed
 
+- Die beiden Helfer (PDF-Seiten, Apple Intelligence) liefen nur auf der macOS-Version, auf
+  der sie gebaut wurden. Die App läuft jetzt ab macOS 14; Apple Intelligence wird ab
+  macOS 26 angeboten.
 - Schriften ohne normalen Schnitt – Futura, DIN Alternate, DIN Condensed, Arial
   Black, Cochin und andere – wurden in Vorschau und Druck still durch die
   Systemschrift ersetzt. Jetzt wird der nächstliegende Schnitt der gewählten
