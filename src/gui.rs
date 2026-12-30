@@ -101,6 +101,23 @@ enum Slot {
     Pending(&'static str),
 }
 
+/// Where the app stands with an update.
+#[derive(Clone, PartialEq)]
+enum Update {
+    Idle,
+    /// Looking; `true` when the user asked, who then always gets an answer.
+    Checking(bool),
+    UpToDate,
+    Available(crate::update::Available),
+    Installing(crate::update::Available),
+    Failed(String),
+}
+
+enum UpdateNews {
+    Checked(anyhow::Result<Option<crate::update::Available>>),
+    Installed(anyhow::Result<()>),
+}
+
 struct Notice {
     text: String,
     /// Raw reason, shown on hover.
@@ -897,6 +914,8 @@ struct App {
     /// The selection the panel last scrolled to.
     scrolled_to: Option<usize>,
     command_down: bool,
+    update: Update,
+    update_rx: Option<mpsc::Receiver<UpdateNews>>,
     symbol_pictures: BTreeMap<u32, egui::TextureHandle>,
     /// Family names set in their own font, made when the font list first shows them.
     font_pictures: BTreeMap<String, egui::TextureHandle>,
@@ -1101,6 +1120,8 @@ impl App {
             settings_open: false,
             scrolled_to: None,
             command_down: false,
+            update: Update::Idle,
+            update_rx: None,
             symbol_pictures: BTreeMap::new(),
             font_pictures: BTreeMap::new(),
             ai_key: String::new(),
@@ -2517,6 +2538,154 @@ impl App {
         self.settings_open = open;
     }
 
+    /// Look for a newer release in the background.
+    fn check_update(&mut self, ctx: &egui::Context, asked: bool) {
+        if self.update_rx.is_some() {
+            return;
+        }
+        // An offer already on the table is not asked for again by the daily look.
+        if !asked && matches!(self.update, Update::Available(_)) {
+            return;
+        }
+        if asked {
+            self.update = Update::Checking(true);
+        } else if self.update == Update::Idle {
+            self.update = Update::Checking(false);
+        }
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(UpdateNews::Checked(crate::update::check()));
+            ctx.request_repaint();
+        });
+        self.update_rx = Some(rx);
+    }
+
+    fn install_update(&mut self, ctx: &egui::Context) {
+        let Update::Available(found) = self.update.clone() else { return };
+        if self.update_rx.is_some() {
+            return;
+        }
+        self.update = Update::Installing(found.clone());
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(UpdateNews::Installed(crate::update::install(&found)));
+            ctx.request_repaint();
+        });
+        self.update_rx = Some(rx);
+    }
+
+    /// The daily look, and what a running check or installation reports.
+    fn poll_update(&mut self, ctx: &egui::Context) {
+        if let Some(news) = self.update_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.update_rx = None;
+            let asked = self.update == Update::Checking(true);
+            match news {
+                UpdateNews::Checked(Ok(Some(found))) => self.update = Update::Available(found),
+                UpdateNews::Checked(Ok(None)) => self.update = if asked { Update::UpToDate } else { Update::Idle },
+                // Being offline is not worth a message unless the user asked.
+                UpdateNews::Checked(Err(e)) => self.update = if asked { Update::Failed(format!("{e:#}")) } else { Update::Idle },
+                UpdateNews::Installed(Ok(())) => {
+                    crate::update::relaunch();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                UpdateNews::Installed(Err(e)) => {
+                    self.settings_open = true;
+                    self.update = Update::Failed(format!("{e:#}"));
+                }
+            }
+        }
+        if self.settings.update_off || crate::update::bundle().is_none() {
+            return;
+        }
+        if crate::update::due(self.settings.update_checked, crate::update::now()) {
+            self.settings.update_checked = Some(crate::update::now());
+            let _ = self.settings.save();
+            self.check_update(ctx, false);
+        }
+        ctx.request_repaint_after(crate::update::WAKE);
+    }
+
+    /// A newer release, offered above everything else until taken or put off.
+    fn update_banner(&mut self, ui: &mut egui::Ui) {
+        let (found, installing) = match &self.update {
+            Update::Available(found) => (found.clone(), false),
+            Update::Installing(found) => (found.clone(), true),
+            _ => return,
+        };
+        let (mut install, mut later) = (false, false);
+        egui::Panel::top("update").show(ui, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if installing {
+                    ui.spinner();
+                    ui.label(format!("OpenLabelr {} wird geladen und geprüft …", found.version));
+                    return;
+                }
+                ui.label(egui::RichText::new(format!("OpenLabelr {} ist da", found.version)).strong());
+                ui.label(egui::RichText::new(format!("(du hast {})", crate::update::current())).weak());
+                if found.image.is_some() {
+                    install = ui.button("Installieren und neu starten").clicked();
+                }
+                ui.hyperlink_to(if found.image.is_some() { "Was ist neu" } else { "Zur Release-Seite" }, &found.page);
+                later = ui.button("Später").on_hover_text("Morgen wird wieder gefragt.").clicked();
+            });
+            ui.add_space(4.0);
+        });
+        if install {
+            self.install_update(ui.ctx());
+        }
+        if later {
+            self.update = Update::Idle;
+        }
+    }
+
+    /// "Updates" in the settings: the switch, a look on demand and what came of it.
+    fn update_settings(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(10.0);
+        ui.label(egui::RichText::new("Updates").heading());
+        let mut auto = !self.settings.update_off;
+        if ui.checkbox(&mut auto, "Automatisch nach Updates suchen").on_hover_text("Einmal am Tag wird bei GitHub nach einer neuen Version gefragt. Installiert wird erst auf deinen Klick.").changed() {
+            self.settings.update_off = !auto;
+            let _ = self.settings.save();
+        }
+        let busy = self.update_rx.is_some();
+        let (mut check, mut install) = (false, false);
+        ui.horizontal(|ui| {
+            check = ui.add_enabled(!busy, egui::Button::new("Jetzt suchen")).clicked();
+            match &self.update {
+                Update::Checking(_) => {
+                    ui.spinner();
+                }
+                Update::UpToDate => {
+                    ui.label(format!("Version {} ist aktuell.", crate::update::current()));
+                }
+                Update::Available(found) => {
+                    ui.label(format!("Version {} ist da.", found.version));
+                    install = found.image.is_some() && ui.button("Installieren").clicked();
+                }
+                Update::Installing(_) => {
+                    ui.spinner();
+                    ui.label("Wird geladen und geprüft …");
+                }
+                Update::Idle | Update::Failed(_) => {
+                    ui.label(egui::RichText::new(format!("Version {}", crate::update::current())).weak());
+                }
+            }
+        });
+        if let Update::Failed(reason) = &self.update {
+            ui.colored_label(ORANGE, reason);
+            ui.hyperlink_to("Zur Release-Seite", crate::update::RELEASES);
+        }
+        if check {
+            self.check_update(ui.ctx(), true);
+        }
+        if install {
+            self.install_update(ui.ctx());
+        }
+    }
+
     fn settings_body(&mut self, ui: &mut egui::Ui) {
         ui.label(egui::RichText::new("Vorschläge").heading());
         let weak = |ui: &mut egui::Ui, text: &str| {
@@ -2568,6 +2737,7 @@ impl App {
             let result = self.settings.save();
             self.report(result);
         }
+        self.update_settings(ui);
     }
 
     /// Printer state, and the gear that opens the settings window.
@@ -2934,6 +3104,10 @@ impl App {
             }
             Command::History => self.tab = Tab::History,
             Command::Settings => self.settings_open = true,
+            Command::Update => {
+                self.settings_open = true;
+                self.check_update(ctx, true);
+            }
             Command::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
         }
     }
@@ -3371,6 +3545,7 @@ impl eframe::App for App {
         self.poll_print();
         self.poll_apple(ui.ctx());
         self.poll_ai(ui.ctx());
+        self.poll_update(ui.ctx());
         if self.armed.is_some() && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             self.cancel_print("Druck abgebrochen");
         }
@@ -3394,6 +3569,7 @@ impl eframe::App for App {
         }
         self.shortcuts(ui);
         self.settings_window(ui.ctx());
+        self.update_banner(ui);
 
         egui::Panel::left("templates").default_size(200.0).show(ui, |ui| self.side_panel(ui));
         egui::Panel::right("properties").default_size(PANEL_WIDTH).show(ui, |ui| {

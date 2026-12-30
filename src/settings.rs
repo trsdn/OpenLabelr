@@ -39,6 +39,11 @@ pub struct Settings {
     pub apple_off: bool,
     /// Keep the endpoint's settings but do not ask it.
     pub ai_off: bool,
+    /// Do not look for updates by itself.
+    pub update_off: bool,
+    /// When the app last looked for an update by itself, in seconds since 1970.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update_checked: Option<i64>,
     /// The roll that was in use last.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub media: Option<String>,
