@@ -17,6 +17,7 @@ mod render;
 mod settings;
 mod suggest;
 mod symbols;
+mod update;
 
 use clap::Parser;
 

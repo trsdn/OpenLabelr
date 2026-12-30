@@ -185,7 +185,22 @@ Die Reihenfolge in `objects` ist die Stapelreihenfolge: spätere Objekte liegen 
 Fehlende Eigenschaften nehmen den Standardwert, ältere Vorlagen laden unverändert; die neuen
 Eigenschaften werden nur gespeichert, wenn sie vom Standard abweichen.
 
+## Updates
+
+Die App fragt einmal am Tag bei den [Releases](https://github.com/trsdn/OpenLabelr/releases)
+nach einer neuen Version und bietet sie oben im Fenster an; „Nach Updates suchen…“ im Menü
+fragt sofort. Installiert wird erst auf Klick: Das Paket wird geladen, seine Signatur mit der
+der laufenden App verglichen (gleiche Developer ID, gleiche Kennung) und von Gatekeeper
+geprüft, dann wird die App ersetzt und neu gestartet. Vorlagen, Verlauf und Einstellungen
+bleiben, sie liegen nicht in der App. Eine selbst gebaute Kopie (ad hoc signiert) ersetzt
+sich nicht selbst und verweist auf die Release-Seite. Abschalten: Einstellungen › Updates.
+
 ## Noch offen
 
 - Die eingelegte Rolle wird nicht erkannt; das Medium wird gewählt.
 - `.lbx`-Rahmenmuster werden als einfacher Rahmen übernommen (gestrichelte Linie bleibt gestrichelt); einfache Rechtecke ohne Füllung und gerade Linien werden übernommen, gefüllte Formen nicht.
+
+## Lizenz
+
+[MIT](LICENSE). Brother, QL-700 und P-touch sind Marken der Brother Industries, Ltd.;
+OpenLabelr ist ein unabhängiges Projekt und steht in keiner Verbindung zu Brother.
