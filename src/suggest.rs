@@ -126,9 +126,9 @@ fn styled(x: f32, y: f32, w: f32, h: f32, content: &str, bold: bool, align: Alig
 pub fn canvas(m: &Media, format: Format, longest: usize, lines: usize, extra: f32) -> (f32, f32) {
     let long = format.length.unwrap_or_else(|| match format.orientation {
         Orientation::Portrait => strip_height(lines),
-        Orientation::Landscape => (longest as f32 * m.cross() * 0.34 + extra).clamp(110.0, 600.0),
+        Orientation::Landscape => (longest as f32 * format.cross(m) * 0.34 + extra).clamp(110.0, 600.0),
     });
-    m.canvas(format.orientation, long)
+    format.canvas(m, long)
 }
 
 /// The canvas of a format for a text as the layouts will see it (title and detail split off).
@@ -140,7 +140,7 @@ pub fn canvas_for(m: &Media, format: Format, text: &str) -> (f32, f32) {
 /// The label of a layout on its canvas; `canvas` as returned by [`canvas`].
 fn wrap(m: &Media, format: Format, (w, h): (f32, f32), source: &str, objects: Vec<Object>) -> Suggestion {
     let length = m.endless().then_some(if format.orientation == Orientation::Portrait { h } else { w });
-    Suggestion { source: source.into(), label: Label { media: m.id.into(), orientation: format.orientation, length, numbering: Default::default(), objects } }
+    Suggestion { source: source.into(), label: Label { media: m.id.into(), orientation: format.orientation, length, flag: format.flag.filter(|_| m.endless()), fold: format.fold, numbering: Default::default(), objects } }
 }
 
 fn line_count(title: &str, detail: &str) -> usize {
@@ -347,7 +347,7 @@ fn qr_layouts(input: &str, media_id: &str, format: Format) -> Vec<Suggestion> {
     let pad = 4.0;
     let longest = title.chars().count().max(detail.chars().count());
     // A band needs room for the code beside the text; a strip is as high as the code needs.
-    let extra = m.cross() - 8.0 + 6.0 * pad;
+    let extra = format.cross(m) - 8.0 + 6.0 * pad;
     let format_h = match (format.orientation, format.length) {
         (Orientation::Portrait, None) => Format { length: Some(strip_height(line_count(&title, &detail)).max(if m.cross() < 120.0 { 120.0 } else { strip_height(2) })), ..format },
         _ => format,
@@ -522,7 +522,7 @@ mod tests {
         let mut renderer = Renderer::new(std::env::temp_dir());
         for mm in [12.7_f32, 17.0, 25.0, 38.0] {
             let height = crate::edit::to_pt(mm);
-            let format = Format { orientation: Orientation::Portrait, length: Some(height) };
+            let format = Format { orientation: Orientation::Portrait, length: Some(height), flag: None, fold: Default::default() };
             for input in ["eSun PLA+ black", "Erdbeermarmelade, heute", "Handbuch https://example.org/h"] {
                 let all = suggest(input, m.id, format, &[]);
                 assert!(all.len() >= 6, "{input}");
@@ -550,7 +550,7 @@ mod tests {
         assert!((crate::edit::to_mm(height("eSun PLA+ black")) - 15.0).abs() < 0.2);
         assert!((crate::edit::to_mm(height("Mus, heute")) - 24.0).abs() < 0.2);
         assert!(height("Mus\nheute\nnoch eine Zeile") > height("Mus, heute"));
-        let band = suggest("eSun PLA+ black", m.id, Format { orientation: Orientation::Landscape, length: None }, &[]);
+        let band = suggest("eSun PLA+ black", m.id, Format { orientation: Orientation::Landscape, length: None, flag: None, fold: Default::default() }, &[]);
         assert!(band.iter().all(|s| s.label.orientation == Orientation::Landscape && s.label.length.is_some()));
         // A fresh text label on endless tape is a short strip, not a 62 mm high band.
         let fresh = Label::text("62", "Text").unwrap();

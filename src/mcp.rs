@@ -41,7 +41,7 @@ fn allowed_file(file: &str, folders: &[PathBuf]) -> anyhow::Result<String> {
 
 fn tools() -> Value {
     let media: Vec<_> = MEDIA.iter().map(|m| m.id).collect();
-    let label_format = "Vollständiges Etikett wie von get_template: {media, orientation: landscape|portrait (auf Endlosrolle ist portrait ein Streifen quer über die Rolle), length (nur Endlosrolle: Höhe des Streifens bzw. Länge des Bandes in Punkt; fehlt = nach Inhalt), numbering:{start,step,digits} (für {nr}), objects:[…]}, Maße in Punkt, Koordinaten wie das Etikett gelesen wird. Platzhalter in text und data: {datum}, {datum+30}, {datum-7}, {zeit}, {jahr}, {monat}, {kw}, {nr} (laufende Nummer, je Kopie eine andere), sonst Eingabefelder. Objekte: \
+    let label_format = "Vollständiges Etikett wie von get_template: {media, orientation: landscape|portrait (auf Endlosrolle ist portrait ein Streifen quer über die Rolle), length (nur Endlosrolle: Höhe des Streifens bzw. Länge des Bandes in Punkt; fehlt = nach Inhalt), flag (nur Endlosrolle: Fahne – Stabdicke in Punkt; das Etikett wird zweimal gedruckt, um den Stab gefaltet und zusammengeklebt, objects beschreiben eine Hälfte) mit fold: vertical (Standard, Hälften nebeneinander) | horizontal (übereinander), numbering:{start,step,digits} (für {nr}), objects:[…]}, Maße in Punkt, Koordinaten wie das Etikett gelesen wird. Platzhalter in text und data: {datum}, {datum+30}, {datum-7}, {zeit}, {jahr}, {monat}, {kw}, {nr} (laufende Nummer, je Kopie eine andere), sonst Eingabefelder. Objekte: \
         {type:text, x,y,w,h, text, font, bold, italic, size, auto_fit, align:left|center|right, invert (weiß auf schwarz im Kasten), underline, valign:top|middle|bottom, line_spacing 0.7–2, spacing -1–10 pt}; \
         {type:rect, x,y,w,h, stroke 0.5–8, radius, style:solid|dashed|dotted|double, fill (schwarze Fläche), shape:rect|ellipse}; \
         {type:line, x,y,w,h, stroke 0.5–8, style} (gerade Linie mittig im Kasten, waagerecht wenn w >= h); \
@@ -55,6 +55,8 @@ fn tools() -> Value {
         "media": {"type": "string", "enum": media},
         "orientation": {"type": "string", "enum": ["portrait", "landscape"], "description": "Nur mit text. Endlosrolle: portrait (Standard) = Streifen, Text quer über die Rolle, landscape = Band, Text längs der Rolle. Gestanzt: landscape (Standard) quer, portrait hochkant."},
         "height_mm": {"type": "number", "description": "Nur mit text auf Endlosrolle: Höhe des Streifens bzw. Länge des Bandes in mm (mindestens 12,7); ohne Angabe passend zum Text, ein Streifen mit einer Zeile ist 15 mm hoch."},
+        "flag_mm": {"type": "number", "description": "Nur Endlosrolle: als Fahne drucken – das Etikett zweimal hintereinander mit leerem Band für einen Stab dieser Dicke in mm (0–40, üblich 6) dazwischen; um den Stab gefaltet und zusammengeklebt ist es von beiden Seiten gleich lesbar. Geht mit template, text, file und label."},
+        "flag_fold": {"type": "string", "enum": ["vertical", "horizontal"], "description": "Nur mit flag_mm. vertical (Standard): Hälften nebeneinander, Faltkante senkrecht, Stab steht – ein Streifen wird dafür in der Mitte geteilt und braucht kein Band mehr. horizontal: Hälften übereinander, Faltkante waagerecht, Stab liegt, die zweite Hälfte steht kopf."},
         "values": {"type": "object", "description": "Platzhalter, z. B. {\"inhalt\":\"Mus\"}", "additionalProperties": {"type": "string"}},
         "start": {"type": "integer", "description": "Erste Nummer für {nr} (jede Kopie zählt um den Schritt der Vorlage weiter)"}
     });
@@ -99,7 +101,16 @@ fn source(args: &Value, folders: &[PathBuf]) -> anyhow::Result<Source> {
         Value::Null => None,
         v => Some(v.as_f64().context("height_mm muss eine Zahl sein")? as f32),
     };
-    Ok(Source { template: text("template"), text: text("text"), file, label, media: text("media"), values, start, orientation, height_mm })
+    let flag_mm = match &args["flag_mm"] {
+        Value::Null => None,
+        v => Some(v.as_f64().context("flag_mm muss eine Zahl sein")? as f32),
+    };
+    let flag_fold = match args["flag_fold"].as_str() {
+        None | Some("vertical") => crate::model::Fold::Vertical,
+        Some("horizontal") => crate::model::Fold::Horizontal,
+        Some(other) => anyhow::bail!("flag_fold „{other}“ unbekannt (vertical oder horizontal)"),
+    };
+    Ok(Source { template: text("template"), text: text("text"), file, label, media: text("media"), values, start, orientation, height_mm, flag_mm, flag_fold })
 }
 
 fn call(library: &Library, folders: &[PathBuf], renderer: &mut Renderer, name: &str, args: &Value) -> anyhow::Result<Value> {
@@ -117,7 +128,7 @@ fn call(library: &Library, folders: &[PathBuf], renderer: &mut Renderer, name: &
         }
         "render_preview" => {
             let label = ops::resolve(library, &source(args, folders)?)?;
-            let png = renderer.render(&label.numbered(0))?.png()?;
+            let png = renderer.render_print(&label.numbered(0))?.png()?;
             Ok(json!([{"type": "image", "mimeType": "image/png", "data": base64::engine::general_purpose::STANDARD.encode(png)}]))
         }
         "print_label" => {

@@ -1,7 +1,7 @@
 //! Actions shared by app, CLI and MCP, so the three behave the same.
 
 use crate::library::{safe_name, Library};
-use crate::model::{media, today, Format, Kind, Label, Object, Orientation, MIN_TAPE_PT};
+use crate::model::{media, today, Fold, Format, Kind, Label, Object, Orientation, MIN_TAPE_PT};
 use crate::render::Renderer;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -21,13 +21,18 @@ pub struct Source {
     pub orientation: Option<Orientation>,
     /// Endless roll: fixed height of the strip (length of the band) in mm; shorter than 12.7 mm becomes 12.7 mm.
     pub height_mm: Option<f32>,
+    /// Endless roll: print a flag to fold around a rod this thick (mm). Works with every source.
+    pub flag_mm: Option<f32>,
+    /// Where the flag is folded: halves side by side (`Vertical`, the standard) or one above the other.
+    pub flag_fold: Fold,
 }
 
 impl Source {
     /// The format asked for, on top of the roll's standard. Only a text label can take one.
     fn format(&self, media_id: &str) -> anyhow::Result<Format> {
         let m = media(media_id)?;
-        let standard = Format::standard(m);
+        // Die-cut labels make no flag; `finish` says so.
+        let standard = Format { flag: self.flag()?.filter(|_| m.endless()), fold: self.flag_fold, ..Format::standard(m) };
         if self.orientation.is_none() && self.height_mm.is_none() {
             return Ok(standard);
         }
@@ -40,7 +45,14 @@ impl Source {
                 Some(crate::edit::to_pt(mm).max(MIN_TAPE_PT))
             }
         };
-        Ok(Format { orientation: self.orientation.unwrap_or(standard.orientation), length })
+        Ok(Format { orientation: self.orientation.unwrap_or(standard.orientation), length, ..standard })
+    }
+
+    /// Rod thickness of the flag asked for, in points.
+    fn flag(&self) -> anyhow::Result<Option<f32>> {
+        let Some(mm) = self.flag_mm else { return Ok(None) };
+        anyhow::ensure!(mm.is_finite() && (0.0..=40.0).contains(&mm), "Stabdicke außerhalb 0–40 mm");
+        Ok(Some(crate::edit::to_pt(mm).min(crate::model::MAX_ROD_PT)))
     }
 }
 
@@ -71,7 +83,7 @@ pub(crate) fn picture_label(library: &Library, file: String, media_id: &str) -> 
         Orientation::Portrait => (m.cross(), long),
     };
     let length = m.page_length.is_none().then_some(long);
-    Ok(Label { media: m.id.into(), orientation, length, numbering: Default::default(), objects: vec![Object { x: 0.0, y: 0.0, w, h, rotation: 0.0, kind: Kind::image(file) }] })
+    Ok(Label { media: m.id.into(), orientation, length, flag: None, fold: Default::default(), numbering: Default::default(), objects: vec![Object { x: 0.0, y: 0.0, w, h, rotation: 0.0, kind: Kind::image(file) }] })
 }
 
 /// Exactly one of template, text, file or label must be given.
@@ -90,6 +102,19 @@ fn finish(mut label: Label, source: &Source) -> anyhow::Result<Label> {
     label = label.filled_open(&source.values, &today());
     if let Some(start) = source.start {
         label.numbering.start = start;
+    }
+    if let Some(rod) = source.flag()? {
+        let m = media(&label.media)?;
+        let old = Format::of(&label);
+        label.flag = Some(rod);
+        label.fold = source.flag_fold;
+        let new = Format::of(&label);
+        // Halves that share the tape's width are narrower than the label was: fit what is on it.
+        if m.endless() && new.cross(m) > 0.0 && (old.cross(m) - new.cross(m)).abs() > 0.01 {
+            let along = |o: &Object| if label.orientation == Orientation::Portrait { o.y + o.h } else { o.x + o.w };
+            let long = label.length.unwrap_or_else(|| label.objects.iter().map(along).fold(0.0, f32::max));
+            crate::edit::resize_objects(&mut label.objects, old.canvas(m, long), new.canvas(m, long));
+        }
     }
     label.validate()?;
     Ok(label)

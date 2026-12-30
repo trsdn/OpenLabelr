@@ -35,9 +35,19 @@ pub struct Shape {
     /// Endlosrolle: Höhe des Streifens bzw. Länge des Bandes in mm (mindestens 12,7), sonst passend zum Text
     #[arg(long, value_name = "MM")]
     hoehe: Option<f32>,
+    /// Endlosrolle: Fahne – zweimal gedruckt, um einen Stab dieser Dicke (mm) gefaltet und zusammengeklebt
+    #[arg(long, value_name = "MM", num_args = 0..=1, default_missing_value = "6")]
+    fahne: Option<f32>,
+    /// Fahne: Hälften übereinander (Faltkante waagerecht, Stab liegt) statt nebeneinander (Faltkante senkrecht)
+    #[arg(long, requires = "fahne")]
+    waagerecht: bool,
 }
 
 impl Shape {
+    fn fold(&self) -> crate::model::Fold {
+        if self.waagerecht { crate::model::Fold::Horizontal } else { crate::model::Fold::Vertical }
+    }
+
     fn orientation(&self) -> Option<Orientation> {
         match (self.band, self.hoch) {
             (true, _) => Some(Orientation::Landscape),
@@ -153,7 +163,7 @@ fn source(from: From) -> anyhow::Result<Source> {
         .iter()
         .map(|s| s.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())).with_context(|| format!("--set erwartet FELD=WERT, nicht „{s}“")))
         .collect::<anyhow::Result<_>>()?;
-    Ok(Source { template: from.template, text: from.text, file: from.file, label: None, media: from.media, values, start: from.start, orientation: from.shape.orientation(), height_mm: from.shape.hoehe })
+    Ok(Source { template: from.template, text: from.text, file: from.file, label: None, media: from.media, values, start: from.start, orientation: from.shape.orientation(), height_mm: from.shape.hoehe, flag_mm: from.shape.fahne, flag_fold: from.shape.fold() })
 }
 
 /// Prints each label and notes it in the history. A failed history write only warns,
@@ -212,7 +222,7 @@ pub fn run(cli: Cli, command: Cmd) -> anyhow::Result<()> {
                 Some(_) => ops::resolve_pages(&library, &source, page)?.into_iter().next().context("keine Seite")?,
                 None => ops::resolve(&library, &source)?,
             };
-            std::fs::write(&path, renderer().render(&label.numbered(0))?.png()?)?;
+            std::fs::write(&path, renderer().render_print(&label.numbered(0))?.png()?)?;
             out(path.display().to_string(), json!({ "file": path }));
         }
         Cmd::History => {
@@ -243,7 +253,10 @@ pub fn run(cli: Cli, command: Cmd) -> anyhow::Result<()> {
             let format = Format {
                 orientation: shape.orientation().unwrap_or(Format::standard(m).orientation),
                 length: shape.hoehe.map(|mm| crate::edit::to_pt(mm).max(crate::model::MIN_TAPE_PT)),
+                flag: shape.fahne.map(|mm| crate::edit::to_pt(mm.clamp(0.0, 40.0)).min(crate::model::MAX_ROD_PT)),
+                fold: shape.fold(),
             };
+            anyhow::ensure!(shape.fahne.is_none() || m.endless(), "--fahne gibt es nur bei Endlosrollen (29, 62)");
             anyhow::ensure!(shape.hoehe.is_none() || m.endless(), "--hoehe gibt es nur bei Endlosrollen (29, 62)");
             let settings = Settings::load();
             // Without an endpoint the on-device model is the only AI there is.

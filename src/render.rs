@@ -2,7 +2,7 @@
 //! (black or white), exactly what the thermal head will do.
 
 use crate::model::{media, Align, ImageMode, Kind, Label, LineStyle, Object, Orientation, Shape, VAlign, PX_PER_PT};
-use cosmic_text::{Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, Style, SwashCache, Weight, Wrap};
+use cosmic_text::{Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, Stretch, Style, SwashCache, Weight, Wrap};
 use std::path::{Path, PathBuf};
 use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, PixmapPaint, PremultipliedColorU8, Rect, Stroke, Transform};
 
@@ -83,11 +83,30 @@ impl Renderer {
             .db()
             .faces()
             .filter_map(|f| f.families.first().map(|(n, _)| n.clone()))
-            .filter(|n| !n.starts_with('.'))
+            // Hidden system fonts, and a bitmap font the glyph cache cannot hold.
+            .filter(|n| !n.starts_with('.') && n != "GB18030 Bitmap")
             .collect();
         names.sort();
         names.dedup();
         names
+    }
+
+    /// The cut of a family that comes closest to regular or bold, upright or italic. The text
+    /// engine takes a family only on an exact match of weight, style and width and silently
+    /// falls back to the system font otherwise: Futura has no regular (only medium), DIN
+    /// Alternate only bold, DIN Condensed only a condensed cut.
+    fn face(&self, family: &str, bold: bool, italic: bool) -> (Weight, Style, Stretch) {
+        let want = if bold { 700 } else { 400 };
+        self.fonts
+            .db()
+            .faces()
+            .filter(|f| f.families.iter().any(|(n, _)| n == family))
+            .min_by_key(|f| {
+                let style = u32::from((f.style != Style::Normal) != italic);
+                let width = (f.stretch.to_number() as i32 - Stretch::Normal.to_number() as i32).unsigned_abs();
+                (style, width, (i32::from(f.weight.0) - want).unsigned_abs())
+            })
+            .map_or((Weight(want as u16), if italic { Style::Italic } else { Style::Normal }, Stretch::Normal), |f| (f.weight, f.style, f.stretch))
     }
 
     pub fn has_font(&self, name: &str) -> bool {
@@ -96,10 +115,8 @@ impl Renderer {
 
     fn layout(&mut self, spec: &TextSpec, size: f32) -> Buffer {
         let family = self.family(spec.font).unwrap_or_else(|| "Helvetica".into());
-        let attrs = Attrs::new()
-            .family(Family::Name(&family))
-            .weight(if spec.bold { Weight::BOLD } else { Weight::NORMAL })
-            .style(if spec.italic { Style::Italic } else { Style::Normal });
+        let (weight, style, stretch) = self.face(&family, spec.bold, spec.italic);
+        let attrs = Attrs::new().family(Family::Name(&family)).weight(weight).style(style).stretch(stretch);
         let mut buffer = Buffer::new(&mut self.fonts, Metrics::new(size, size * LINE_HEIGHT * spec.line));
         buffer.set_wrap(Wrap::None);
         buffer.set_size(None, None);
@@ -147,7 +164,7 @@ impl Renderer {
     /// Printable canvas in points: (width, height) as the label is read.
     pub fn canvas_pt(&mut self, label: &Label) -> anyhow::Result<(f32, f32)> {
         let m = media(&label.media)?;
-        let cross = m.cross();
+        let cross = crate::model::Format::of(label).cross(m);
         let long = match (m.long(), label.length) {
             (Some(fixed), _) => fixed,
             (None, Some(len)) => len.max(crate::model::MIN_TAPE_PT),
@@ -182,6 +199,17 @@ impl Renderer {
         }
         // The QL-700 cannot cut pieces shorter than about 12.7 mm.
         end.ceil().clamp(36.0, 2800.0)
+    }
+
+    /// The name of a family set in the family itself, `height` pixels high, for pickers.
+    pub fn font_sample(&mut self, family: &str, height: u32) -> Bitmap {
+        let spec = TextSpec::plain(family, family, false, false);
+        let size = height as f32 * 0.6;
+        let width = (self.measure(&spec, size).0.ceil() as u32 + 4).clamp(8, 1200);
+        let mut layer = Pixmap::new(width, height.max(1)).unwrap_or_else(|| unreachable!("non-zero size"));
+        self.draw_text(&mut layer, &spec, size, Align::Left, VAlign::Middle, true, false);
+        let pixels = layer.pixels().iter().map(|p| if p.alpha() > 127 { 0 } else { 255 }).collect();
+        Bitmap { width, height: height.max(1), pixels }
     }
 
     /// A square picture of one symbol, for pickers.
@@ -223,6 +251,37 @@ impl Renderer {
         }
         let pixels = canvas.pixels().iter().map(|p| if luma(p.red(), p.green(), p.blue()) < 128.0 { 0 } else { 255 }).collect();
         Ok(Bitmap { width: pw, height: ph, pixels })
+    }
+
+    /// What goes to the printer: the label, or for a flag both halves with the wrap between them.
+    /// Halves side by side fold like a book and both read upright; halves one above the other
+    /// fold like a tent card, so the second is printed upside down.
+    pub fn render_print(&mut self, label: &Label) -> anyhow::Result<Bitmap> {
+        let half = self.render(label)?;
+        let Some(gap) = label.flag_gap() else { return Ok(half) };
+        let gap = (gap * PX_PER_PT).round() as u32;
+        let (w, h) = (half.width as usize, half.height as usize);
+        let along = label.fold == crate::model::Fold::Vertical;
+        let (width, height) = if along { (2 * half.width + gap, half.height) } else { (half.width, 2 * half.height + gap) };
+        let long = if label.orientation == Orientation::Landscape { half.width } else { half.height };
+        anyhow::ensure!(label.printed_long(long as f32 / PX_PER_PT) <= 2800.0, "Fahne zu lang: beide Hälften und der Stab brauchen mehr als 988 mm");
+        let mut pixels = vec![255u8; width as usize * height as usize];
+        let stride = width as usize;
+        for y in 0..h {
+            let row = &half.pixels[y * w..(y + 1) * w];
+            pixels[y * stride..y * stride + w].copy_from_slice(row);
+            if along {
+                let x0 = w + gap as usize;
+                pixels[y * stride + x0..y * stride + x0 + w].copy_from_slice(row);
+            } else {
+                // Turned by 180°: last row first, each row backwards.
+                let to = height as usize - 1 - y;
+                for (x, p) in row.iter().enumerate() {
+                    pixels[to * stride + w - 1 - x] = *p;
+                }
+            }
+        }
+        Ok(Bitmap { width, height, pixels })
     }
 
     fn object(&mut self, o: &Object) -> anyhow::Result<Pixmap> {
@@ -683,7 +742,7 @@ mod tests {
     #[test]
     fn continuous_tape_grows_with_text() {
         let mut r = renderer();
-        let band = crate::model::Format { orientation: Orientation::Landscape, length: None };
+        let band = crate::model::Format { orientation: Orientation::Landscape, length: None, flag: None, fold: Default::default() };
         let short = r.render(&Label::text_in("62", band, "Ab").unwrap()).unwrap();
         let long = r.render(&Label::text_in("62", band, "Ein sehr viel längerer Text").unwrap()).unwrap();
         assert!(long.width > 2 * short.width);
@@ -1039,6 +1098,25 @@ mod tests {
     }
 
     #[test]
+    fn a_family_without_a_regular_cut_is_still_used() {
+        let mut r = renderer();
+        // Only where the fonts are installed (macOS): Futura has no regular, DIN Condensed only a condensed bold.
+        for family in ["Futura", "DIN Condensed", "Arial Black"] {
+            if !r.has_font(family) {
+                continue;
+            }
+            for (bold, italic) in [(false, false), (true, true)] {
+                let buffer = r.layout(&TextSpec { text: "Hamburg", font: family, bold, italic, line: 1.0, track: 0.0 }, 40.0);
+                let used: Vec<String> = buffer.layout_runs().flat_map(|run| run.glyphs.iter().map(|g| g.font_id).collect::<Vec<_>>()).filter_map(|id| r.fonts.db().face(id).map(|f| f.families[0].0.clone())).collect();
+                assert!(!used.is_empty() && used.iter().all(|u| u == family), "{family} bold={bold} italic={italic}: {used:?}");
+            }
+            let sample = r.font_sample(family, 52);
+            assert!(sample.height == 52 && sample.pixels.contains(&0));
+        }
+        assert!(!r.families().iter().any(|f| f == "GB18030 Bitmap"));
+    }
+
+    #[test]
     fn portrait_swaps_canvas() {
         let mut label = Label::text("29x90", "x").unwrap();
         label.orientation = Orientation::Portrait;
@@ -1047,4 +1125,51 @@ mod tests {
         let b = renderer().render(&label).unwrap();
         assert_eq!((b.width, b.height), (306, 991));
     }
+
+    #[test]
+    fn a_flag_is_both_halves_with_the_wrap_between_and_a_strip_turns_the_second() {
+        use crate::model::Format;
+        // 10 mm rod: 31.4 mm of blank tape, 371 dots.
+        let rod = 28.35;
+        for orientation in [Orientation::Landscape, Orientation::Portrait] {
+            let fold = if orientation == Orientation::Landscape { crate::model::Fold::Vertical } else { crate::model::Fold::Horizontal };
+            let mut label = Label::text_in("62", Format { orientation, length: Some(100.0), flag: Some(rod), fold }, "Ab").unwrap();
+            let whole = renderer().render_print(&label).unwrap();
+            label.flag = None;
+            let half = renderer().render(&label).unwrap();
+            assert_eq!(renderer().render_print(&label).unwrap().pixels, half.pixels, "no flag, no change");
+            let (w, h, gap) = (half.width, half.height, 371);
+            let at = |x: u32, y: u32| whole.pixels[(y * whole.width + x) as usize];
+            let of = |x: u32, y: u32| half.pixels[(y * half.width + x) as usize];
+            if orientation == Orientation::Landscape {
+                assert_eq!((whole.width, whole.height), (2 * w + gap, h));
+                for (x, y) in (0..w).step_by(7).flat_map(|x| (0..h).step_by(7).map(move |y| (x, y))) {
+                    assert_eq!((at(x, y), at(w + gap + x, y)), (of(x, y), of(x, y)), "side by side, both upright");
+                }
+                assert!((w..w + gap).all(|x| (0..h).all(|y| at(x, y) == 255)), "the wrap is blank");
+            } else {
+                assert_eq!((whole.width, whole.height), (w, 2 * h + gap));
+                for (x, y) in (0..w).step_by(7).flat_map(|x| (0..h).step_by(7).map(move |y| (x, y))) {
+                    assert_eq!((at(x, y), at(w - 1 - x, 2 * h + gap - 1 - y)), (of(x, y), of(x, y)), "the second half is upside down");
+                }
+                assert!((h..h + gap).all(|y| (0..w).all(|x| at(x, y) == 255)), "the wrap is blank");
+            }
+            assert!(half.pixels.contains(&0));
+        }
+        // Die-cut labels cannot make a flag, and a rod has a sane thickness.
+        let mut die_cut = Label::text("29x90", "x").unwrap();
+        die_cut.flag = Some(17.0);
+        assert!(die_cut.validate().unwrap_err().to_string().contains("Endlosrollen"));
+        let mut thick = Label::text("62", "x").unwrap();
+        thick.flag = Some(500.0);
+        assert!(thick.validate().unwrap_err().to_string().contains("Stabdicke"));
+        // Old labels have no flag and a plain label does not write one.
+        assert!(!serde_json::to_string(&Label::text("62", "x").unwrap()).unwrap().contains("flag"));
+        thick.flag = Some(17.0);
+        assert_eq!(thick.printed_long(100.0), 100.0, "side by side on a strip needs no more tape");
+        thick.fold = crate::model::Fold::Horizontal;
+        let back: Label = serde_json::from_str(&serde_json::to_string(&thick).unwrap()).unwrap();
+        assert_eq!((back.flag, back.printed_long(100.0).round()), (Some(17.0), 253.0));
+    }
 }
+

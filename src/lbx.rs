@@ -209,7 +209,7 @@ pub fn import(path: &Path, library: &Library, has_font: &dyn Fn(&str) -> bool) -
             kind,
         });
     }
-    let label = Label { media: id.into(), orientation, length, numbering: Default::default(), objects };
+    let label = Label { media: id.into(), orientation, length, flag: None, fold: Default::default(), numbering: Default::default(), objects };
     label.validate()?;
     Ok(Imported { label, warnings })
 }
