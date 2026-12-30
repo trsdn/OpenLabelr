@@ -110,17 +110,25 @@ fn run(program: &str, args: &[&std::ffi::OsStr]) -> anyhow::Result<String> {
     Ok(text)
 }
 
-/// Signing identifier and Developer ID team of a bundle; `None` for the team of an ad hoc signature.
-fn identity(bundle: &Path) -> anyhow::Result<(String, Option<String>)> {
-    let text = run("/usr/bin/codesign", &["-dv".as_ref(), "--verbose=2".as_ref(), bundle.as_os_str()])?;
-    signer(&text).context("Signatur nicht lesbar")
+/// What a release of OpenLabelr has to be: this app, signed with the Developer ID of its
+/// publisher. `codesign` checks it against the certificate chain; nothing it prints is parsed.
+const REQUIREMENT: &str = "=anchor apple generic and identifier \"app.openlabelr\" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"G69Z5BNY97\"";
+
+/// Whether a bundle is intact and a release as `REQUIREMENT` describes it.
+fn trusted(bundle: &Path) -> anyhow::Result<()> {
+    run("/usr/bin/codesign", &["--verify".as_ref(), "--deep".as_ref(), "--strict".as_ref(), "-R".as_ref(), REQUIREMENT.as_ref(), bundle.as_os_str()]).map(|_| ())
 }
 
-/// The same from `codesign -dv`'s report.
-fn signer(report: &str) -> Option<(String, Option<String>)> {
-    let field = |key: &str| report.lines().find_map(|l| l.strip_prefix(key)).map(str::trim);
-    let team = field("TeamIdentifier=").filter(|t| !t.is_empty() && *t != "not set").map(str::to_string);
-    Some((field("Identifier=")?.to_string(), team))
+/// The version a bundle states in its (signed) Info.plist.
+fn bundle_version(bundle: &Path) -> anyhow::Result<String> {
+    let plist = bundle.join("Contents/Info.plist");
+    Ok(run("/usr/bin/plutil", &["-extract".as_ref(), "CFBundleShortVersionString".as_ref(), "raw".as_ref(), "-o".as_ref(), "-".as_ref(), plist.as_os_str()])?.trim().to_string())
+}
+
+/// A fetched bundle may replace this app when it is the announced version and newer than this one:
+/// an old release, however well signed, is not put back.
+fn version_fits(found: &str, announced: &str, current: &str) -> bool {
+    found == announced && newer(found, current)
 }
 
 /// Unmounts the disk image when the installation ends, however it ends.
@@ -137,20 +145,18 @@ impl Drop for Mounted {
 pub fn install(update: &Available) -> anyhow::Result<()> {
     let url = update.image.as_deref().context("Diese Version hat kein Installationspaket; bitte von der Release-Seite laden")?;
     let bundle = bundle().context("Diese Kopie läuft nicht als App und kann sich nicht selbst ersetzen")?;
-    // An update must come from whoever signed this copy. A copy built on one's own Mac is
-    // signed ad hoc and has nobody to compare with.
-    let (id, team) = identity(&bundle)?;
-    let team = team.context("Diese Kopie ist selbst gebaut (ohne Developer ID) und wird nicht automatisch ersetzt; bitte von der Release-Seite laden")?;
+    // Only a released copy replaces itself; one built on one's own Mac is left alone.
+    trusted(&bundle).context("Diese Kopie ist selbst gebaut (keine veröffentlichte Version) und wird nicht automatisch ersetzt; bitte von der Release-Seite laden")?;
 
     let work = std::env::temp_dir().join(format!("openlabelr-update-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work)?;
-    let result = replace(url, &bundle, &id, &team, &work);
+    let result = replace(url, &update.version, &bundle, &work);
     let _ = std::fs::remove_dir_all(&work);
     result
 }
 
-fn replace(url: &str, bundle: &Path, id: &str, team: &str, work: &Path) -> anyhow::Result<()> {
+fn replace(url: &str, version: &str, bundle: &Path, work: &Path) -> anyhow::Result<()> {
     let image = work.join("OpenLabelr.dmg");
     let mut response = agent(600).get(url).header("User-Agent", "OpenLabelr").call().context("Download fehlgeschlagen")?;
     anyhow::ensure!(response.status().is_success(), "Download: GitHub meldet {}", response.status());
@@ -163,19 +169,26 @@ fn replace(url: &str, bundle: &Path, id: &str, team: &str, work: &Path) -> anyho
     run("/usr/bin/hdiutil", &["attach".as_ref(), "-nobrowse".as_ref(), "-readonly".as_ref(), "-noautoopen".as_ref(), "-mountpoint".as_ref(), mount.as_os_str(), image.as_os_str()])?;
     let _mounted = Mounted(mount.clone());
     let fresh = mount.join(APP);
-    anyhow::ensure!(fresh.is_dir(), "Im Installationspaket fehlt {APP}");
-    run("/usr/bin/codesign", &["--verify".as_ref(), "--deep".as_ref(), "--strict".as_ref(), fresh.as_os_str()]).context("Die Signatur des Updates ist ungültig")?;
-    let (new_id, new_team) = identity(&fresh)?;
-    anyhow::ensure!(new_id == id && new_team.as_deref() == Some(team), "Das Update ist anders signiert als diese App und wird nicht installiert");
-    run("/usr/sbin/spctl", &["--assess".as_ref(), "--type".as_ref(), "execute".as_ref(), fresh.as_os_str()]).context("Gatekeeper lehnt das Update ab")?;
+    anyhow::ensure!(fresh.is_dir() && !fresh.is_symlink(), "Im Installationspaket fehlt {APP}");
 
-    // Copy beside the old bundle (the same volume), then swap by renaming: at no moment is
-    // there half an app.
+    // Copy beside the old bundle (the same volume) and check that copy, the very files that
+    // will run, then swap by renaming: at no moment is there half an app.
     let parent = bundle.parent().context("App ohne Ordner")?;
     let (staged, old) = (parent.join(".OpenLabelr.update.app"), parent.join(".OpenLabelr.old.app"));
     let _ = std::fs::remove_dir_all(&staged);
     let _ = std::fs::remove_dir_all(&old);
     run("/usr/bin/ditto", &[fresh.as_os_str(), staged.as_os_str()]).context("Die neue Version ließ sich nicht neben die alte kopieren (fehlen Schreibrechte für den Ordner?)")?;
+    let checked = (|| {
+        trusted(&staged).context("Das Update ist nicht wie OpenLabelr signiert und wird nicht installiert")?;
+        run("/usr/sbin/spctl", &["--assess".as_ref(), "--type".as_ref(), "execute".as_ref(), staged.as_os_str()]).context("Gatekeeper lehnt das Update ab")?;
+        let found = bundle_version(&staged)?;
+        anyhow::ensure!(version_fits(&found, version, current()), "Das Paket enthält Version {found} statt {version} und wird nicht installiert");
+        Ok(())
+    })();
+    if let Err(e) = checked {
+        let _ = std::fs::remove_dir_all(&staged);
+        return Err(e);
+    }
     std::fs::rename(bundle, &old).context("Die alte Version ließ sich nicht beiseitelegen")?;
     if let Err(e) = std::fs::rename(&staged, bundle) {
         // Put the old one back rather than leave nothing.
@@ -240,11 +253,22 @@ mod tests {
     }
 
     #[test]
-    fn the_signer_is_read_from_codesigns_report() {
-        let signed = "Executable=/Applications/OpenLabelr.app/Contents/MacOS/openlabelr\nIdentifier=app.openlabelr\nFormat=app bundle\nTeamIdentifier=G69Z5BNY97\n";
-        assert_eq!(signer(signed), Some(("app.openlabelr".into(), Some("G69Z5BNY97".into()))));
-        let ad_hoc = "Identifier=app.openlabelr\nSignature=adhoc\nTeamIdentifier=not set\n";
-        assert_eq!(signer(ad_hoc), Some(("app.openlabelr".into(), None)));
-        assert_eq!(signer("no signature"), None);
+    fn a_fetched_bundle_must_be_the_announced_version_and_newer() {
+        assert!(version_fits("0.3.0", "0.3.0", "0.2.0"));
+        assert!(!version_fits("0.1.0", "0.3.0", "0.2.0"), "an old release under a new tag");
+        assert!(!version_fits("0.2.0", "0.2.0", "0.2.0") && !version_fits("0.1.0", "0.1.0", "0.2.0"));
+    }
+
+    /// The installed copy is signed with the publisher's Developer ID on the developer's Mac only.
+    #[test]
+    fn the_requirement_takes_a_release_and_no_ad_hoc_or_foreign_bundle() {
+        let installed = Path::new("/Applications/OpenLabelr.app");
+        if installed.is_dir() && run("/usr/bin/codesign", &["-dv".as_ref(), installed.as_os_str()]).is_ok_and(|t| t.contains("TeamIdentifier=G69Z5BNY97")) {
+            trusted(installed).unwrap();
+            assert!(!bundle_version(installed).unwrap().is_empty());
+        }
+        // Apple's own apps are well signed, but not ours.
+        assert!(trusted(Path::new("/System/Applications/Calculator.app")).is_err());
+        assert!(trusted(Path::new("/nonexistent.app")).is_err());
     }
 }
