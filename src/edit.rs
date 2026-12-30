@@ -287,7 +287,7 @@ pub fn classify(before: (&Label, &BTreeMap<String, String>), after: (&Label, &BT
             _ => None,
         };
     }
-    if old.objects.len() != new.objects.len() || old_values != new_values || (old.media.as_str(), old.orientation, old.length) != (new.media.as_str(), new.orientation, new.length) {
+    if old.objects.len() != new.objects.len() || old_values != new_values || (old.media.as_str(), old.orientation, old.length, old.flag, old.fold) != (new.media.as_str(), new.orientation, new.length, new.flag, new.fold) {
         return None;
     }
     let mut differing = old.objects.iter().zip(&new.objects).enumerate().filter(|(_, (a, b))| a != b);
@@ -374,7 +374,7 @@ mod tests {
     }
 
     fn label(objects: Vec<Object>) -> Label {
-        Label { media: "29x90".into(), orientation: Orientation::Landscape, length: None, numbering: Default::default(), objects }
+        Label { media: "29x90".into(), orientation: Orientation::Landscape, length: None, flag: None, fold: Default::default(), numbering: Default::default(), objects }
     }
 
     #[test]

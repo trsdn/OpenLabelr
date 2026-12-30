@@ -83,10 +83,10 @@ pub fn job(label: &Label, bitmap: &Bitmap, copies: u32) -> anyhow::Result<Vec<u8
 /// The bitmaps of `copies` printed labels: all the same, unless `{nr}` counts up.
 fn pages(renderer: &mut Renderer, label: &Label, copies: u32) -> anyhow::Result<Vec<Bitmap>> {
     if !label.uses_nr() {
-        let bitmap = renderer.render(label)?;
+        let bitmap = renderer.render_print(label)?;
         return Ok(vec![bitmap]);
     }
-    (0..copies).map(|k| renderer.render(&label.numbered(k))).collect()
+    (0..copies).map(|k| renderer.render_print(&label.numbered(k))).collect()
 }
 
 /// One page per bitmap, each cut after it. A single bitmap is printed `copies` times.
@@ -272,6 +272,18 @@ mod tests {
         let one = pages(&mut renderer, &plain, 3).unwrap();
         assert_eq!(one.len(), 1);
         assert_eq!(job_pages(&plain, &[&one[0]; 3], Cut::Each).unwrap(), job(&plain, &one[0], 3).unwrap());
+    }
+
+    #[test]
+    fn a_flag_goes_to_the_printer_as_one_long_piece() {
+        let mut renderer = Renderer::new(std::env::temp_dir());
+        let format = crate::model::Format { orientation: Orientation::Portrait, length: Some(100.0), flag: Some(17.0), fold: crate::model::Fold::Horizontal };
+        let flag = Label::text_in("62", format, "Ab").unwrap();
+        let plain = Label { flag: None, ..flag.clone() };
+        let (one, two) = (pages(&mut renderer, &plain, 1).unwrap(), pages(&mut renderer, &flag, 1).unwrap());
+        // Twice the label and once around the 6 mm rod (53.4 pt, 223 dots).
+        assert_eq!(two[0].height, 2 * one[0].height + 223);
+        assert!(job(&flag, &two[0], 1).unwrap().len() > 2 * job(&plain, &one[0], 1).unwrap().len() - 300);
     }
 
     #[test]

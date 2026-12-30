@@ -79,6 +79,8 @@ fn conform(mut label: Label, media_id: &str, format: Format) -> Label {
     if label.media == media_id {
         label.orientation = format.orientation;
         label.length = format.length;
+        label.flag = format.flag;
+        label.fold = format.fold;
     }
     label
 }

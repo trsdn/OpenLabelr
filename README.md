@@ -154,7 +154,18 @@ Ursprung oben links, so wie das Etikett gelesen wird. Auf Endlosrollen ist `port
 sich nach dem Inhalt (mindestens 12,7 mm). Gestanzt ist `landscape` quer, `portrait` hochkant.
 Ein Streifen mit einer Zeile ist 15 mm hoch und verbraucht dazu 3 mm Vorlauf an jedem Ende. CLI:
 `--text … --media 62 --hoehe 25` (Streifen 25 mm hoch), `--band` (Band), `--hoch` (gestanzt hochkant);
-MCP: `orientation` und `height_mm` neben `text`. Jedes Objekt hat `type`, `x`, `y`, `w`, `h` (optional `rotation`, im
+MCP: `orientation` und `height_mm` neben `text`.
+
+**Fahne** (nur Endlos): `flag` ist die Dicke eines Stabs in Punkt. Das Etikett wird dann zweimal
+gedruckt, dazwischen bleibt Band für einmal um den Stab frei; um den Stab gelegt und Rücken an Rücken
+zusammengeklebt ist es von beiden Seiten gleich lesbar. `objects` beschreiben eine Hälfte. `fold`
+wählt die Faltkante: `vertical` (Standard) stellt die Hälften nebeneinander (Stab steht), `horizontal`
+übereinander, die zweite kopfüber (Stab liegt). Folgen die Hälften längs der Rolle aufeinander, wird
+das Etikett doppelt so lang; teilen sie sich die Breite der Rolle (Streifen nebeneinander), ist jede
+halb so breit und es braucht kein Band mehr. In der App: „Fahne“ unter Zuschnitt; CLI: `--fahne [MM]`
+(ohne Zahl 6 mm) und `--waagerecht`; MCP: `flag_mm` und `flag_fold`, mit jeder Quelle.
+
+Jedes Objekt hat `type`, `x`, `y`, `w`, `h` (optional `rotation`, im
 Uhrzeigersinn) und je nach Typ:
 
 | `type` | Eigenschaften (Standard) |

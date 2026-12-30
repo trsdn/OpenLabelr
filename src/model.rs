@@ -51,14 +51,6 @@ impl Media {
         if self.endless() { Orientation::Portrait } else { Orientation::Landscape }
     }
 
-    /// Canvas (width, height as read) for a length along the tape; die-cut labels ignore `long`.
-    pub fn canvas(&self, orientation: Orientation, long: f32) -> (f32, f32) {
-        let long = self.long().unwrap_or(long.clamp(MIN_TAPE_PT, 2800.0));
-        match orientation {
-            Orientation::Landscape => (long, self.cross()),
-            Orientation::Portrait => (self.cross(), long),
-        }
-    }
 }
 
 /// How a label sits on the roll: its orientation and, on endless tape, the fixed length
@@ -67,16 +59,49 @@ impl Media {
 pub struct Format {
     pub orientation: Orientation,
     pub length: Option<f32>,
+    /// A flag on endless tape: thickness of the rod it is folded around, see `Label::flag`.
+    pub flag: Option<f32>,
+    /// Where a flag is folded.
+    pub fold: Fold,
 }
 
 impl Format {
     /// Strip on endless tape (text across the roll), long side along the tape on die-cut labels; automatic length.
     pub fn standard(m: &Media) -> Format {
-        Format { orientation: m.default_orientation(), length: None }
+        Format { orientation: m.default_orientation(), length: None, flag: None, fold: Fold::default() }
+    }
+
+    /// Whether the halves of a flag follow each other along the tape (which then gets longer)
+    /// instead of sharing its width.
+    pub fn flag_along(&self) -> bool {
+        self.flag.is_some() && (self.orientation == Orientation::Landscape) == (self.fold == Fold::Vertical)
+    }
+
+    /// Room across the tape for the label: all of it, or for a flag that shares the width half of
+    /// what the wrap around the rod leaves.
+    pub fn cross(&self, m: &Media) -> f32 {
+        match self.flag {
+            Some(rod) if m.endless() && !self.flag_along() => (m.cross() - rod * std::f32::consts::PI) / 2.0,
+            _ => m.cross(),
+        }
+    }
+
+    /// Canvas (width, height as read) for a length along the tape; die-cut labels ignore `long`.
+    pub fn canvas(&self, m: &Media, long: f32) -> (f32, f32) {
+        let long = m.long().unwrap_or(long.clamp(MIN_TAPE_PT, 2800.0));
+        match self.orientation {
+            Orientation::Landscape => (long, self.cross(m)),
+            Orientation::Portrait => (self.cross(m), long),
+        }
+    }
+
+    /// The thickest rod that leaves each half of a flag sharing the tape's width `MIN_HALF_PT`.
+    pub fn max_rod(&self, m: &Media) -> f32 {
+        if self.flag_along() || self.flag.is_none() { MAX_ROD_PT } else { ((m.cross() - 2.0 * MIN_HALF_PT) / std::f32::consts::PI).clamp(0.0, MAX_ROD_PT) }
     }
 
     pub fn of(label: &Label) -> Format {
-        Format { orientation: label.orientation, length: label.length }
+        Format { orientation: label.orientation, length: label.length, flag: label.flag, fold: label.fold }
     }
 }
 
@@ -93,6 +118,17 @@ pub enum Orientation {
     #[default]
     Landscape,
     Portrait,
+}
+
+/// The fold of a flag, as the label is read: `Vertical` puts the halves side by side (the rod
+/// stands upright, both read upright), `Horizontal` one above the other (the rod lies flat,
+/// the second half is printed upside down).
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Fold {
+    #[default]
+    Vertical,
+    Horizontal,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug, Default)]
@@ -311,6 +347,12 @@ impl Default for Numbering {
     }
 }
 
+/// Thickest rod a flag can go around (40 mm) and the one assumed without a choice (6 mm).
+pub const MAX_ROD_PT: f32 = 113.4;
+pub const DEFAULT_ROD_PT: f32 = 17.0;
+/// Narrowest half of a flag that shares the tape's width (7 mm).
+pub const MIN_HALF_PT: f32 = 20.0;
+
 /// Height of an automatic strip across the roll: 15 mm for one line, 24 mm for two, 8 mm more for each further line (in points).
 pub fn strip_height(lines: usize) -> f32 {
     let mm = if lines <= 1 { 15.0 } else { 24.0 + 8.0 * (lines - 2) as f32 };
@@ -332,6 +374,13 @@ pub struct Label {
     /// Fixed printable length of continuous tape; `None` follows the content.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub length: Option<f32>,
+    /// A flag on endless tape: the label is printed twice with blank tape between, folded around
+    /// a rod and stuck back to back so both sides read the same. The value is the rod's thickness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flag: Option<f32>,
+    /// Where the flag is folded; `objects` always describe one half.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub fold: Fold,
     #[serde(default, skip_serializing_if = "is_default")]
     pub numbering: Numbering,
     pub objects: Vec<Object>,
@@ -348,11 +397,13 @@ impl Label {
         let m = media(media_id)?;
         let lines = text.lines().count().max(1);
         let long = format.length.unwrap_or(if format.orientation == Orientation::Portrait { strip_height(lines) } else { 200.0 });
-        let (w, h) = m.canvas(format.orientation, long);
+        let (w, h) = format.canvas(m, long);
         Ok(Label {
             media: m.id.into(),
             orientation: format.orientation,
             length: m.endless().then_some(if format.orientation == Orientation::Portrait { h } else { w }).filter(|_| format.length.is_some() || format.orientation == Orientation::Portrait),
+            flag: format.flag.filter(|_| m.endless()),
+            fold: format.fold,
             numbering: Numbering::default(),
             objects: vec![Object {
                 x: 0.0,
@@ -408,7 +459,24 @@ impl Label {
         if let Some(l) = self.length {
             anyhow::ensure!(l.is_finite() && (20.0..=2800.0).contains(&l), "Länge außerhalb 20–2800 pt");
         }
+        if let Some(rod) = self.flag {
+            anyhow::ensure!(media(&self.media)?.endless(), "Eine Fahne gibt es nur auf Endlosrollen (29, 62)");
+            anyhow::ensure!(rod.is_finite() && (0.0..=MAX_ROD_PT).contains(&rod), "Stabdicke außerhalb 0–40 mm");
+            let format = Format::of(self);
+            anyhow::ensure!(format.cross(media(&self.media)?) >= MIN_HALF_PT - 0.01, "Stab zu dick für diese Rolle: neben ihm bleiben je Hälfte weniger als 7 mm (höchstens {:.1} mm)", format.max_rod(media(&self.media)?) * 25.4 / 72.0);
+        }
         Ok(())
+    }
+
+    /// Blank tape between the two halves of a flag: once around the rod.
+    pub fn flag_gap(&self) -> Option<f32> {
+        self.flag.map(|rod| rod * std::f32::consts::PI)
+    }
+
+    /// Tape printed for a canvas of length `long`: a flag folded across the tape is two halves
+    /// and the wrap between them, one that shares the width needs no more.
+    pub fn printed_long(&self, long: f32) -> f32 {
+        self.flag_gap().filter(|_| Format::of(self).flag_along()).map_or(long, |gap| 2.0 * long + gap)
     }
 
     /// Names of the `{placeholders}` the user can fill in (`{datum}`, `{nr}` and the like are automatic).

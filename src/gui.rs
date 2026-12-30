@@ -5,7 +5,7 @@ use crate::menu::Command;
 use crate::edit::{self, Corner, EditKey, Guide, History, KeyAction, Targets};
 use crate::{code, history};
 use crate::library::Library;
-use crate::model::{media, today, Align, Format, ImageMode, Kind, Label, LineStyle, Media, Object, Orientation, Shape, Symbology, VAlign, MEDIA, MIN_TAPE_PT, PX_PER_PT};
+use crate::model::{media, today, Fold, DEFAULT_ROD_PT, Align, Format, ImageMode, Kind, Label, LineStyle, Media, Object, Orientation, Shape, Symbology, VAlign, MEDIA, MIN_TAPE_PT, PX_PER_PT};
 use crate::ops;
 use crate::print::Cut;
 use crate::render::{Bitmap, Renderer};
@@ -898,6 +898,8 @@ struct App {
     scrolled_to: Option<usize>,
     command_down: bool,
     symbol_pictures: BTreeMap<u32, egui::TextureHandle>,
+    /// Family names set in their own font, made when the font list first shows them.
+    font_pictures: BTreeMap<String, egui::TextureHandle>,
     library: Library,
     renderer: Renderer,
     families: Vec<String>,
@@ -975,10 +977,12 @@ impl App {
         Label::text_in(media_id, format, "Text").unwrap_or_else(|_| unreachable!("built-in media id"))
     }
 
-    /// The format with what a roll cannot have taken away: die-cut labels have no length.
+    /// The format with what a roll cannot have taken away: die-cut labels have no length and make no flag.
     fn format_for(&self, media_id: &str, format: Format) -> Format {
         match media(media_id) {
-            Ok(m) if !m.endless() => Format { length: None, ..format },
+            Ok(m) if !m.endless() => Format { length: None, flag: None, ..format },
+            // Halves that share the tape's width leave only so much for the rod.
+            Ok(m) => Format { flag: format.flag.map(|rod| rod.min(format.max_rod(m))), ..format },
             _ => format,
         }
     }
@@ -1010,6 +1014,8 @@ impl App {
         let (longest, lines) = self.text_stats();
         let canvas = suggest::canvas(m, format, longest, lines, 0.0);
         self.label.orientation = format.orientation;
+        self.label.flag = format.flag;
+        self.label.fold = format.fold;
         self.label.length = m.endless().then_some(if format.orientation == Orientation::Portrait { canvas.1 } else { canvas.0 });
         edit::resize_objects(&mut self.label.objects, old, canvas);
         // Roll and format are not edits of the draft.
@@ -1096,6 +1102,7 @@ impl App {
             scrolled_to: None,
             command_down: false,
             symbol_pictures: BTreeMap::new(),
+            font_pictures: BTreeMap::new(),
             ai_key: String::new(),
             grab: None,
             guides: Vec::new(),
@@ -1262,7 +1269,7 @@ impl App {
     fn follow_format_of(&mut self, label: &Label) {
         let other_roll = label.media != self.label.media;
         let fixed_differs = self.format.length.is_some() && label.length != self.format.length;
-        if other_roll || label.orientation != self.format.orientation || fixed_differs {
+        if other_roll || label.orientation != self.format.orientation || fixed_differs || (label.flag, label.fold) != (self.format.flag, self.format.fold) {
             self.format = Format::of(label);
         }
     }
@@ -1907,6 +1914,8 @@ impl App {
                 std::mem::swap(&mut o.w, &mut o.h);
                 fresh.orientation = self.label.orientation;
             }
+            fresh.flag = self.label.flag;
+            fresh.fold = self.label.fold;
             *page = fresh;
         }
     }
@@ -2319,9 +2328,30 @@ impl App {
                 group(ui, "Schrift");
                 grid(ui, "font", |ui| {
                     ui.label("Schriftart");
-                    egui::ComboBox::from_id_salt("font").width(ui.available_width() - 8.0).selected_text(font.clone()).show_ui(ui, |ui| {
+                    egui::ComboBox::from_id_salt("font").width(ui.available_width() - 8.0).height(380.0).selected_text(font.clone()).show_ui(ui, |ui| {
+                        // Every family is shown in its own font.
+                        let row = egui::vec2(ui.available_width().max(280.0), 28.0);
                         for family in &self.families {
-                            ui.selectable_value(font, family.clone(), family);
+                            let (rect, response) = ui.allocate_exact_size(row, egui::Sense::click());
+                            if ui.is_rect_visible(rect) {
+                                let visuals = ui.style().interact_selectable(&response, font == family);
+                                if font == family || response.hovered() {
+                                    ui.painter().rect_filled(rect, 4.0, visuals.weak_bg_fill);
+                                }
+                                // Twice the row's height in pixels keeps the letters smooth.
+                                let texture = self.font_pictures.entry(family.clone()).or_insert_with(|| {
+                                    let b = self.renderer.font_sample(family, 56);
+                                    let ink: Vec<egui::Color32> = b.pixels.iter().map(|p| egui::Color32::from_white_alpha(255 - p)).collect();
+                                    ui.ctx().load_texture(format!("font-{family}"), egui::ColorImage::new([b.width as usize, b.height as usize], ink), egui::TextureOptions::LINEAR)
+                                });
+                                let size = texture.size_vec2() * (row.y / texture.size_vec2().y);
+                                let at = egui::Rect::from_min_size(rect.min + egui::vec2(6.0, 0.0), size).intersect(rect);
+                                let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(at.width() / size.x, 1.0));
+                                ui.painter().image(texture.id(), at, uv, visuals.text_color());
+                            }
+                            if response.on_hover_text(family).clicked() {
+                                *font = family.clone();
+                            }
                         }
                     });
                     ui.end_row();
@@ -2675,14 +2705,16 @@ impl App {
             }
         });
         if let Some(orientation) = picked.filter(|o| *o != self.format.orientation) {
-            self.change_format(&m.id.to_string(), Format { orientation, length: None });
+            self.change_format(&m.id.to_string(), Format { orientation, length: None, ..self.format });
         }
 
         if m.endless() {
             self.length_row(ui, m);
+            self.flag_row(ui, m);
         }
         ui.add_space(6.0);
-        let long = self.renderer.canvas_pt(&self.label).map(|c| edit::long_side(self.label.orientation, c)).unwrap_or(0.0);
+        // A flag uses the tape for both halves and the wrap around the rod.
+        let long = self.renderer.canvas_pt(&self.label).map(|c| self.label.printed_long(edit::long_side(self.label.orientation, c))).unwrap_or(0.0);
         let (pw, ph) = edit::paper_mm(m, self.label.orientation, long);
         ui.label(egui::RichText::new(format!("Etikett: {} × {} mm", edit::fmt_dim(pw), edit::fmt_dim(ph))).size(16.0).strong());
         if m.endless() {
@@ -2728,7 +2760,45 @@ impl App {
         });
         if let Some(pt) = chosen {
             let length = (pt > 0.0).then_some(pt);
-            self.change_format(m.id, Format { orientation: self.format.orientation, length });
+            self.change_format(m.id, Format { length, ..self.format });
+        }
+    }
+
+    /// Endless tape: print the label twice to fold it around a rod, readable from both sides.
+    fn flag_row(&mut self, ui: &mut egui::Ui, m: &'static Media) {
+        ui.add_space(4.0);
+        let mut format = self.format;
+        let mut on = format.flag.is_some();
+        let mut rod = format.flag.unwrap_or(DEFAULT_ROD_PT);
+        let mut changed = ui
+            .checkbox(&mut on, "Fahne (beidseitig, um einen Stab)")
+            .on_hover_text("Druckt das Etikett zweimal, mit leerem Band für den Stab dazwischen. Um den Stab gelegt und Rücken an Rücken zusammengeklebt ist es von beiden Seiten gleich lesbar.")
+            .changed();
+        if on {
+            ui.horizontal(|ui| {
+                for (fold, title, hint) in [
+                    (Fold::Vertical, "Nebeneinander", "Faltkante senkrecht: links und rechts dasselbe, der Stab steht."),
+                    (Fold::Horizontal, "Übereinander", "Faltkante waagerecht: oben und unten dasselbe, der Stab liegt. Die untere Hälfte wird kopfüber gedruckt, damit sie nach dem Falten richtig steht."),
+                ] {
+                    if ui.selectable_label(format.fold == fold, title).on_hover_text(hint).clicked() && format.fold != fold {
+                        format.fold = fold;
+                        changed = true;
+                    }
+                }
+            });
+            format.flag = Some(rod);
+            ui.horizontal(|ui| {
+                ui.label("Stabdicke");
+                changed |= mm_field(ui, &mut rod, 0.0..=format.max_rod(m));
+            });
+            ui.label(if format.flag_along() {
+                "Die Hälften folgen aufeinander: das Etikett wird doppelt so lang."
+            } else {
+                "Das Etikett wird in der Mitte geteilt: jede Hälfte ist halb so breit, kein Band mehr."
+            });
+        }
+        if changed {
+            self.change_format(m.id, Format { flag: on.then_some(rod.max(0.0)), ..format });
         }
     }
 
@@ -2740,7 +2810,7 @@ impl App {
         let mut each = Vec::new();
         for job in self.jobs() {
             if let Ok(c) = self.renderer.canvas_pt(&job) {
-                each.push(edit::long_side(job.orientation, c));
+                each.push(job.printed_long(edit::long_side(job.orientation, c)));
             }
         }
         let Some(&first) = each.first() else { return };
@@ -3086,19 +3156,47 @@ impl App {
         // Room for the dimension lines: above the label and (as wide as the text) to its left.
         let (dim_top, dim_left) = (34.0, 72.0);
         let room = egui::vec2(ui.available_width() - 24.0 - 2.0 * dim_left, (ui.available_height() - 210.0 - pager - dim_top).max(90.0));
-        let scale = (room.x / size.x).min(room.y / size.y).min(1.0);
-        let (area, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), size.y * scale + 24.0 + dim_top), egui::Sense::hover());
+        // A flag shows the whole piece of tape: this half, the wrap around the rod and the second half.
+        let gap = self.label.flag_gap().map(|g| g * PX_PER_PT);
+        let along = self.label.fold == Fold::Vertical;
+        let whole = match gap {
+            Some(g) if along => egui::vec2(2.0 * size.x + g, size.y),
+            Some(g) => egui::vec2(size.x, 2.0 * size.y + g),
+            None => size,
+        };
+        let scale = (room.x / whole.x).min(room.y / whole.y).min(1.0);
+        let (area, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), whole.y * scale + 24.0 + dim_top), egui::Sense::hover());
         let id = egui::Id::new(CANVAS_ID);
         let response = ui.interact(area, id, egui::Sense::click_and_drag());
-        let rect = egui::Rect::from_center_size(area.center() + egui::vec2(0.0, dim_top / 2.0), size * scale);
+        let whole_rect = egui::Rect::from_center_size(area.center() + egui::vec2(0.0, dim_top / 2.0), whole * scale);
+        let rect = egui::Rect::from_min_size(whole_rect.min, size * scale);
         let canvas_pt = self.renderer.canvas_pt(&self.label).ok();
         let focused = response.has_focus();
         let painter = ui.painter();
-        painter.rect_filled(rect.expand(6.0), 8.0, egui::Color32::WHITE);
-        painter.rect_stroke(rect.expand(6.0), 8.0, ui.visuals().widgets.noninteractive.bg_stroke, egui::StrokeKind::Outside);
+        painter.rect_filled(whole_rect.expand(6.0), 8.0, egui::Color32::WHITE);
+        painter.rect_stroke(whole_rect.expand(6.0), 8.0, ui.visuals().widgets.noninteractive.bg_stroke, egui::StrokeKind::Outside);
         painter.image(texture.id(), rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+        if gap.is_some() {
+            // The second half as it is printed (below the first: upside down), faded because it is not edited here.
+            let second = egui::Rect::from_min_size(whole_rect.max - size * scale, size * scale);
+            let uv = if along { egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)) } else { egui::Rect::from_min_max(egui::pos2(1.0, 1.0), egui::pos2(0.0, 0.0)) };
+            painter.image(texture.id(), second, uv, egui::Color32::WHITE);
+            painter.rect_filled(second, 0.0, egui::Color32::from_white_alpha(150));
+            let wrap = if along {
+                egui::Rect::from_min_max(rect.right_top(), second.left_bottom())
+            } else {
+                egui::Rect::from_min_max(rect.left_bottom(), second.right_top())
+            };
+            painter.rect_filled(wrap, 0.0, egui::Color32::from_gray(228));
+            let fold = if along { [wrap.center_top(), wrap.center_bottom()] } else { [wrap.left_center(), wrap.right_center()] };
+            painter.extend(egui::Shape::dashed_line(&fold, egui::Stroke::new(1.0, egui::Color32::from_gray(110)), 5.0, 4.0));
+            let galley = painter.layout_no_wrap("Stab".into(), egui::FontId::proportional(12.0), egui::Color32::from_gray(90));
+            if galley.size().x + 4.0 < wrap.width() && galley.size().y + 8.0 < wrap.height() {
+                painter.galley(wrap.center() - galley.size() / 2.0 - egui::vec2(0.0, if along { 0.0 } else { galley.size().y / 2.0 + 3.0 }), galley, egui::Color32::from_gray(90));
+            }
+        }
         if focused {
-            painter.rect_stroke(rect.expand(6.0), 8.0, egui::Stroke::new(1.5, BLUE.gamma_multiply(0.5)), egui::StrokeKind::Outside);
+            painter.rect_stroke(whole_rect.expand(6.0), 8.0, egui::Stroke::new(1.5, BLUE.gamma_multiply(0.5)), egui::StrokeKind::Outside);
         }
 
         // Screen points per label point.
@@ -3166,7 +3264,7 @@ impl App {
         if let Some(canvas) = canvas_pt {
             dimension_lines(ui, rect, canvas);
             let long = edit::long_side(self.label.orientation, canvas);
-            let line = edit::size_line(self.media(), canvas, long);
+            let line = edit::size_line(self.media(), canvas, self.label.printed_long(long));
             ui.vertical_centered(|ui| ui.label(egui::RichText::new(line).size(14.0)));
         }
         self.pager(ui);
@@ -3385,6 +3483,33 @@ mod tests {
     }
 
     #[test]
+    fn a_flag_splits_a_strip_in_the_middle_or_doubles_its_length() {
+        let mut app = app("flag");
+        app.input = "Tomate".into();
+        let strip = Format { orientation: Orientation::Portrait, length: None, flag: None, fold: Fold::Vertical };
+        app.change_format("62", strip);
+        let plain = app.renderer.canvas_pt(&app.label).unwrap();
+        // Side by side on a strip: each half is half of what the 6 mm rod leaves, the tape no longer.
+        app.change_format("62", Format { flag: Some(17.0), ..strip });
+        let half = app.renderer.canvas_pt(&app.label).unwrap();
+        assert!((half.0 - (plain.0 - 17.0 * std::f32::consts::PI) / 2.0).abs() < 0.01 && half.1 == plain.1);
+        assert!(app.label.objects.iter().all(|o| o.x + o.w <= half.0 + 0.5), "the draft fits the half");
+        assert!(app.tiles.iter().all(|t| (t.label.flag, t.label.fold) == (Some(17.0), Fold::Vertical)));
+        let whole = app.renderer.render_print(&app.label).unwrap();
+        assert!((whole.width as f32 - plain.0 * PX_PER_PT).abs() <= 2.0 && app.label.printed_long(half.1) == half.1);
+        // One above the other: full width, twice the height and the wrap.
+        app.change_format("62", Format { flag: Some(17.0), fold: Fold::Horizontal, ..strip });
+        let full = app.renderer.canvas_pt(&app.label).unwrap();
+        assert_eq!(full.0, plain.0);
+        assert!(app.label.printed_long(full.1) > 2.0 * full.1);
+        // The narrow roll leaves less for the rod, a die-cut label makes no flag.
+        app.change_format("29", Format { flag: Some(17.0), ..strip });
+        assert!(app.label.flag.unwrap() < 11.0 && app.label.validate().is_ok());
+        app.change_format("29x90", Format { flag: Some(17.0), ..strip });
+        assert_eq!(app.label.flag, None);
+    }
+
+    #[test]
     fn format_changes_resize_a_draft_and_re_propose_typed_text() {
         let mut app = app("format");
         app.change_format("62", Format::standard(media("62").unwrap()));
@@ -3394,14 +3519,14 @@ mod tests {
         app.input_changed();
         let strip = app.label.length.unwrap();
         // A fixed height is kept by every suggestion.
-        app.change_format("62", Format { orientation: Orientation::Portrait, length: Some(edit::to_pt(30.0)) });
+        app.change_format("62", Format { orientation: Orientation::Portrait, length: Some(edit::to_pt(30.0)), flag: None, fold: Default::default() });
         assert!(app.tiles.iter().all(|t| t.source.starts_with("Vorlage") || t.label.length == Some(edit::to_pt(30.0))));
         assert_ne!(app.label.length, Some(strip));
         // A hand-made draft with several objects is scaled, not replaced.
         two_objects(&mut app);
         let before = app.label.objects.clone();
         let old = app.renderer.canvas_pt(&app.label).unwrap();
-        app.change_format("62", Format { orientation: Orientation::Landscape, length: Some(edit::to_pt(100.0)) });
+        app.change_format("62", Format { orientation: Orientation::Landscape, length: Some(edit::to_pt(100.0)), flag: None, fold: Default::default() });
         let new = app.renderer.canvas_pt(&app.label).unwrap();
         assert_eq!(app.label.objects.len(), before.len());
         assert!((app.label.objects[0].w - before[0].w * new.0 / old.0).abs() < 0.1);
