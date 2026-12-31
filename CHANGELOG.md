@@ -9,7 +9,7 @@ neue Version; dessen Text wird zu den Release-Notizen.
 
 ## [Unreleased]
 
-## [0.2.0] - 2026-12-30
+## [0.2.0] - 2026-12-31
 
 Die erste veröffentlichte Version.
 
